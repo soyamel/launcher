@@ -30,10 +30,13 @@ fi
 # Login item (start at login), ignore duplicates
 osascript -e 'tell application "System Events" to make login item at end with properties {path:"'"$APP"'", hidden:true}' >/dev/null 2>&1 || true
 pkill Launcher 2>/dev/null || true
-open "$APP"
+sleep 1
+open "$APP" || { sleep 2; open "$APP"; }
 echo ""
 echo "Installed. One manual step left:"
 echo "System Settings > Privacy & Security > Accessibility > enable Launcher"
 echo "(needed for double-tap Command; Ctrl+Option+L works without it)"
-open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-read -p "Press Enter to close..."
+if [ -z "$LAUNCHER_AUTO_UPDATE" ]; then
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+  read -p "Press Enter to close..."
+fi
