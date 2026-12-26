@@ -5,7 +5,10 @@ import CoreServices
 
 struct Item { var title: String; var subtitle: String; var action: () -> Void }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+    func windowDidResignKey(_ notification: Notification) {
+        if panel.isVisible { hidePanel() }
+    }
     var panel: NSPanel!
     var field: NSTextField!
     var table: NSTableView!
@@ -21,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var debounceTimer: Timer?
     var eventTap: CFMachPort?
     var previousInputSourceID: String?
+    var clipboardHistory: [String] = []
+    var lastChangeCount = NSPasteboard.general.changeCount
     var bookmarks: [(title: String, url: String)] = []
     var bookmarksMTime: Date?
     var flagsHandler: ((NSEvent) -> Void)?
@@ -42,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         mainMenu.addItem(editItem)
         NSApp.mainMenu = mainMenu
         scanApps()
+        startClipboardWatcher()
         startAutoUpdateWatcher()
         buildPanel()
         registerHotKey()
@@ -82,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         panel.level = .floating
         panel.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.97)
         panel.isMovableByWindowBackground = true
+        panel.delegate = self
 
         field = NSTextField(frame: NSRect(x: 16, y: 356, width: 608, height: 48))
         field.font = NSFont.systemFont(ofSize: 26)
@@ -241,6 +248,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 break
             }
         }
+        // Keep an app search across opens, but always clear clipboard
+        // mode so its history is fresh.
+        if field.stringValue.lowercased().hasPrefix("/c") {
+            field.stringValue = ""
+        }
+        update(query: field.stringValue)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
@@ -254,7 +267,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         case #selector(NSResponder.insertNewline(_:)): activateSelected(); return true
         case #selector(NSResponder.cancelOperation(_:)): hidePanel(); return true
         case #selector(NSResponder.moveDown(_:)): moveSelection(1); return true
-        case #selector(NSResponder.moveUp(_:)): moveSelection(-1); return true
+        case #selector(NSResponder.moveUp(_:)):
+            if field.stringValue.isEmpty {
+                field.stringValue = "/c "
+                update(query: "/c ")
+                return true
+            }
+            moveSelection(-1); return true
         default: return false
         }
     }
@@ -283,6 +302,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let q = raw.trimmingCharacters(in: .whitespaces)
         lastQuery = q
         translateTask?.cancel()
+
+        if q.lowercased() == "/c" || q.lowercased().hasPrefix("/c ") {
+            let kw = String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces).lowercased()
+            let matched = kw.isEmpty ? clipboardHistory :
+                clipboardHistory.filter { $0.lowercased().contains(kw) }
+            items = matched.map { text in
+                let oneLine = text.replacingOccurrences(of: "\n", with: " ")
+                return Item(title: String(oneLine.prefix(80)),
+                            subtitle: "回车复制 · \(text.count) 字符") { [weak self] in
+                    self?.copyToClipboard(text)
+                }
+            }
+            if items.isEmpty {
+                items = [Item(title: "剪贴板历史是空的", subtitle: "复制点东西再来（Launcher 重启后历史清空）", action: {})]
+            }
+            table.reloadData()
+            table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            return
+        }
 
         if q.lowercased() == "/b" || q.lowercased().hasPrefix("/b ") {
             let kw = String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces).lowercased()
@@ -363,6 +401,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 NSWorkspace.shared.open(URL(fileURLWithPath: app.path))
             })
         }
+        if !lower.isEmpty {
+            for cmd in systemCommands {
+                if fuzzyScore(query: lower, target: cmd.keywords) != nil {
+                    result.append(Item(title: cmd.title, subtitle: cmd.subtitle, action: cmd.action))
+                }
+            }
+        }
         if result.isEmpty {
             result = [Item(title: "没找到", subtitle: "试试 tr + 文字翻译，或输入算式", action: {})]
         }
@@ -388,6 +433,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         guard qi == q.count else { return nil }
         return score - t.count  // shorter names rank higher
+    }
+
+    // Clipboard history: poll changeCount every 0.5s, keep last 50 texts
+    // in memory only. Skips concealed content (password managers mark it
+    // org.nspasteboard.ConcealedType).
+    func startClipboardWatcher() {
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let pb = NSPasteboard.general
+            guard pb.changeCount != self.lastChangeCount else { return }
+            self.lastChangeCount = pb.changeCount
+            let types = pb.types?.map { $0.rawValue } ?? []
+            if types.contains("org.nspasteboard.ConcealedType") { return }
+            guard let text = pb.string(forType: .string),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  text.count <= 10000 else { return }
+            self.clipboardHistory.removeAll { $0 == text }
+            self.clipboardHistory.insert(text, at: 0)
+            if self.clipboardHistory.count > 50 {
+                self.clipboardHistory = Array(self.clipboardHistory.prefix(50))
+            }
+        }
+    }
+
+    // System commands: lock / sleep / restart / shutdown / logout / empty trash.
+    // Restart, shutdown and logout go through Finder, which prompts to save
+    // open documents first, so a stray Enter cannot lose work silently.
+    func runShell(_ path: String, _ args: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        try? p.run()
+    }
+    func appleScript(_ src: String) {
+        runShell("/usr/bin/osascript", ["-e", src])
+    }
+    var systemCommands: [(title: String, subtitle: String, keywords: String, action: () -> Void)] {
+        [
+            ("锁定屏幕 Lock", "立即锁屏", "lock suoping 锁屏 锁定", { [weak self] in
+                self?.runShell("/usr/bin/pmset", ["displaysleepnow"])
+            }),
+            ("睡眠 Sleep", "让 Mac 睡眠", "sleep shuimian 睡眠 休眠", { [weak self] in
+                self?.runShell("/usr/bin/pmset", ["sleepnow"])
+            }),
+            ("重启 Restart", "通过 Finder 重启，会提示保存", "restart reboot chongqi 重启", { [weak self] in
+                self?.appleScript("tell application \"Finder\" to restart")
+            }),
+            ("关机 Shut Down", "通过 Finder 关机，会提示保存", "shutdown poweroff guanji 关机", { [weak self] in
+                self?.appleScript("tell application \"Finder\" to shut down")
+            }),
+            ("注销 Log Out", "退出登录，会提示保存", "logout log out zhuxiao 注销 退出登录", { [weak self] in
+                self?.appleScript("tell application \"System Events\" to log out")
+            }),
+            ("清空废纸篓 Empty Trash", "永久删除废纸篓内容", "empty trash qingkong 清空 废纸篓 垃圾桶", { [weak self] in
+                self?.appleScript("tell application \"Finder\" to empty trash")
+            }),
+            ("屏幕保护 Screen Saver", "启动屏幕保护", "screensaver screen saver pingbao 屏保 屏幕保护", { [weak self] in
+                self?.runShell("/usr/bin/open", ["-a", "ScreenSaverEngine"])
+            }),
+        ]
     }
 
     // Chrome bookmarks: ~/Library/Application Support/Google/Chrome/Default/Bookmarks
