@@ -1,50 +1,65 @@
 # Launcher
 
 A tiny Alfred-like launcher for macOS, written in a single Swift file.
-No dependencies, no Powerpack.
+No dependencies, no Powerpack. Gruvbox theme, keyboard-first.
 
-## Features
+## Install
 
-- **App search** — fuzzy (subsequence) matching, ranked by match quality
-- **Calculator** — type an expression like `123*456`, Enter copies the result
-- **Translation** — type `tr` + text for Chinese ⇄ English (auto-detected),
-  Enter copies the translation; the source text is shown under the result
-
-## Install (double-click)
-
-1. Clone or download this repo
-2. Double-click **`install.command`**
-   - If macOS blocks it: right-click → Open, or run
-     `xattr -d com.apple.quarantine install.command` once
-3. In **System Settings → Privacy & Security → Accessibility**, enable **Launcher**
-   (required for the double-tap Command hotkey)
-
-The installer compiles `Launcher.swift`, packages it as
-`~/Applications/Launcher.app`, signs it (Apple Development identity if
-available, otherwise ad-hoc), adds it to Login Items, and launches it.
+1. Clone this repo to `~/Desktop/repo/launcher`
+2. Run `./install.command` (kills the running copy, compiles, signs,
+   installs to `~/Applications/Launcher.app`, relaunches)
+3. Enable **Launcher** in System Settings → Privacy & Security →
+   Accessibility (double-tap Command, window tiling) and Automation →
+   Google Chrome (for `bt` tab search)
 
 Requires Xcode Command Line Tools (`swiftc`): `xcode-select --install`.
+Signing with a stable Apple Development identity matters: ad-hoc rebuilds
+lose Accessibility permission every time.
 
 ## Usage
 
-| Action | How |
+Show / hide: double-tap **⌘ Command** (any key in between cancels), or
+**⌃⌥L**. Esc always closes. On open, recent/frequent apps come first.
+
+| Command | What it does |
 |---|---|
-| Show / hide | Double-tap **⌘ Command**, or **⌃⌥L** (no permission needed) |
-| Search apps | Type the name, e.g. `crm` matches Chrome |
-| Calculate | Type `123*456` |
-| Translate | Type `tr hello` or `tr 你好` |
-| Navigate | ↑ / ↓ |
-| Confirm | Enter (opens app / copies result) |
-| Close | Esc |
+| type a name | Fuzzy app search, Enter launches |
+| `123*456` | Calculator, Enter copies result |
+| `tr <text>` | Chinese ⇄ English translation, Enter copies |
+| paste a URL | Query params expand; Enter a row to edit that value |
+| `bm <kw>` / `bt <kw>` | Chrome bookmarks / tabs, Enter opens/jumps |
+| `wi <kw>` | Switch to a window by title |
+| `vc <kw>` | VS Code projects |
+| `rf <kw>` | Recent files |
+| `cb` or ↑ at top | Clipboard history (50, memory only) |
+| `pq [n]` | Paste queue: paste last n clipboard items in order with ⌘V |
+| `;` / `;;` | Snippets search / new snippet. ⌘N new, ⌘E edit, ⌘⇧⌫ delete (30-day `recovery` inside `;`) |
+| ⌃Y / ⌃⇧Y | Snippet panel / capture selection as snippet |
+| `j <note>` / `todo <note>` | Quick notes, `j` alone lists, `j clear`, `j trash` |
+| `ai <prompt>` | Single-shot AI generation (Gemini), Enter copies |
+| `ai` | AI history (last 100), right-side preview, Tab to scroll it, ⌘⇧⌫ delete one, `ai --clear` clears all |
+| ⌃⇧E | Explain selected text with AI |
+| `cfg` | Settings: API key, model, system prompt (auto-saves) |
+| `lo <name>` | Window layout from `layouts.json` (fuzzy app match) |
+| `/m h/l/k/j…` | Vim-style window tiling |
+| `po` | Portal window |
+| `port <n>` / `port <n> kill` | Show process on a port / kill it (typed `kill` required) |
+| `coffee [min\|off]` | Keep awake via `caffeinate`, command shown |
+| `quit [app]` | Quit a running app |
+| `ss` | Agent status board (Claude Code / Codex running/done/waiting). Hooks into their configs only after you consent on first use |
+| `/help [kw]` | List all commands |
+
+Most two-letter commands also work with a slash prefix (`/c`, `/b`, …).
 
 ## Notes
 
-- Translation uses Google Translate's free endpoint with a 250 ms debounce
-  and an in-memory cache. Expect ~200–400 ms network latency.
-- Signing with a stable identity matters: ad-hoc signed rebuilds lose
-  their Accessibility permission every time. If you have an Apple
-  Development certificate, the installer uses it automatically.
-- Starts at login via a Login Item added by the installer.
+- Only the highlighted row shows its instruction subtitle; descriptive
+  subtitles (paths, URLs) always show.
+- After an action, focus returns to the previous app unless a new app
+  was opened.
+- Local data (`config.json` with API key, `snippets.json`, `notes.json`,
+  `ai-history.json`) lives in the repo folder and is gitignored.
+- Translation uses Google Translate's free endpoint, 250 ms debounce.
 
 ## License
 
