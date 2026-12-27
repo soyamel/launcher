@@ -2,6 +2,8 @@
 # Double-click to install Launcher
 set -e
 cd "$(dirname "$0")"
+pkill Launcher 2>/dev/null || true
+sleep 0.5
 APP="$HOME/Applications/Launcher.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 echo "Compiling..."
@@ -15,6 +17,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleShortVersionString</key><string>1.0.0</string>
 <key>LSUIElement</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>
+<key>NSAppleEventsUsageDescription</key><string>Launcher reads Chrome tabs and window info.</string>
 </dict></plist>
 PLIST
 
@@ -45,11 +48,4 @@ osascript -e 'tell application "System Events" to make login item at end with pr
 pkill Launcher 2>/dev/null || true
 sleep 1
 open "$APP" || { sleep 2; open "$APP"; }
-echo ""
-echo "Installed. One manual step left:"
-echo "System Settings > Privacy & Security > Accessibility > enable Launcher"
-echo "(needed for double-tap Command; Ctrl+Option+L works without it)"
-if [ -z "$LAUNCHER_AUTO_UPDATE" ]; then
-  open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-  read -p "Press Enter to close..."
-fi
+echo "Launcher installed and opened."

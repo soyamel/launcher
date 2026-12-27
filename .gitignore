@@ -1,2 +1,10 @@
 .DS_Store
 *.app/
+config.json
+snippets.json
+snippets-trash.json
+notes.json
+notes-trash.json
+ai-history.json
+Launcher.app/
+.DS_Store

@@ -3,7 +3,7 @@ import Carbon
 import ApplicationServices
 import CoreServices
 
-struct Item { var title: String; var subtitle: String; var action: () -> Void }
+struct Item { var title: String; var subtitle: String; var preview: String = ""; var action: () -> Void }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSTextViewDelegate {
     func windowDidResignKey(_ notification: Notification) {
@@ -12,6 +12,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var panel: NSPanel!
     var field: NSTextField!
     var table: NSTableView!
+    var listScroll: NSScrollView!
+    var previewScroll: NSScrollView!
+    var previewView: NSTextView!
     var items: [Item] = []
     var apps: [(name: String, path: String, keywords: String)] = []
     var hotKeyRef: EventHotKeyRef?
@@ -25,6 +28,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var eventTap: CFMachPort?
     var previousInputSourceID: String?
     var previousApp: NSRunningApplication?
+    var snippetHotKeyRef: EventHotKeyRef?
+    var captureHotKeyRef: EventHotKeyRef?
+    var explainHotKeyRef: EventHotKeyRef?
     var clipboardHistory: [String] = []
     var coffeeProcess: Process?
     var coffeeUntil: Date?
@@ -72,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     var list = self.loadSnippets()
                     if idx < list.count { list.remove(at: idx); self.saveSnippets(list) }
                     self.snippetEditor?.orderOut(nil)
+                    self.restorePreviousApp()
                     return nil
                 }
                 self.persistSnippetEditor()
@@ -93,6 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                         for i in dupes.sorted(by: >) { cleaned.remove(at: i) }
                         self.saveSnippets(cleaned)
                         self.snippetEditor?.orderOut(nil)
+                        self.restorePreviousApp()
                     } else {
                         self.snippetEditor?.makeFirstResponder(self.snippetTitleField)
                         self.snippetTitleField?.selectText(nil)
@@ -100,11 +108,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     return nil
                 }
                 self.snippetEditor?.orderOut(nil)
+                self.restorePreviousApp()
+                return nil
+            }
+            if event.modifierFlags.contains(.command) && event.keyCode == 51
+                && (self.field.stringValue == "ai" || self.field.stringValue == "/ai") {
+                let row = max(self.table.selectedRow, 0)
+                var hist = self.loadAIHistory()
+                if row < hist.count {
+                    hist.remove(at: row)
+                    self.saveAIHistory(hist)
+                    self.update(query: self.field.stringValue)
+                }
                 return nil
             }
             guard self.snippetMode else { return event }
             if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "n" {
                 self.openSnippetEditor(index: nil); return nil
+            }
+            if event.modifierFlags.contains(.command) && event.keyCode == 51 { // Cmd+Delete
+                let row = max(self.table.selectedRow, 0)
+                if row < self.items.count {
+                    let name = self.items[row].title
+                    var list = self.loadSnippets()
+                    let removed = list.filter { $0.name == name }
+                    list.removeAll { $0.name == name }
+                    self.saveSnippets(list)
+                    var trash = self.loadTrash()
+                    trash.insert(contentsOf: removed.map {
+                        TrashedSnippet(name: $0.name, content: $0.content,
+                                       deletedAt: Date().timeIntervalSince1970)
+                    }, at: 0)
+                    self.saveTrash(trash)
+                    self.update(query: self.field.stringValue)
+                }
+                return nil
             }
             if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "e" {
                 let row = max(self.table.selectedRow, 0)
@@ -149,7 +187,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         panel.titlebarAppearsTransparent = true
         panel.titleVisibility = .hidden
         panel.isFloatingPanel = true
-        panel.level = .floating
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.hidesOnDeactivate = false
         panel.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 0.98) // Gruvbox bg #282828
         panel.isMovableByWindowBackground = true
         panel.delegate = self
@@ -163,6 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         field.placeholderString = "Search"
         field.delegate = self
         field.focusRingType = .none
+        field.wantsLayer = true
         panel.contentView?.addSubview(field)
 
         let scroll = NSScrollView(frame: NSRect(x: 16, y: 16, width: 608, height: 328))
@@ -182,6 +223,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         panel.contentView?.addSubview(scroll)
+        listScroll = scroll
+        previewScroll = NSScrollView(frame: NSRect(x: 640, y: 16, width: 324, height: 328))
+        previewView = NSTextView(frame: previewScroll.bounds)
+        previewView.isEditable = false
+        previewView.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        previewView.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
+        previewView.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
+        previewView.textContainerInset = NSSize(width: 10, height: 10)
+        previewScroll.documentView = previewView
+        previewScroll.hasVerticalScroller = true
+        previewScroll.isHidden = true
+        panel.contentView?.addSubview(previewScroll)
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.panel.isVisible else { return event }
+            if event.keyCode == 48, self.previewScroll?.isHidden == false {
+                if self.panel.firstResponder === self.previewView {
+                    self.panel.makeFirstResponder(self.field)
+                } else {
+                    self.panel.makeFirstResponder(self.previewView)
+                }
+                self.refreshFocusHint()
+                return nil
+            }
+            return event
+        }
         update(query: "")
     }
 
@@ -248,15 +314,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         RegisterEventHotKey(UInt32(kVK_ANSI_L), UInt32(controlKey | optionKey), hid,
                             GetApplicationEventTarget(), 0, &hotKeyRef)
         // Snippet mode: Control+Y (his SnippetsLab habit)
-        var snippetHotKeyRef: EventHotKeyRef?
         let hid2 = EventHotKeyID(signature: OSType(0x4C4E4348), id: 2)
         RegisterEventHotKey(UInt32(kVK_ANSI_Y), UInt32(controlKey), hid2,
                             GetApplicationEventTarget(), 0, &snippetHotKeyRef)
-        var captureHotKeyRef: EventHotKeyRef?
         let hid3 = EventHotKeyID(signature: OSType(0x4C4E4348), id: 3)
         RegisterEventHotKey(UInt32(kVK_ANSI_Y), UInt32(controlKey | shiftKey), hid3,
                             GetApplicationEventTarget(), 0, &captureHotKeyRef)
-        var explainHotKeyRef: EventHotKeyRef?
         let hid4 = EventHotKeyID(signature: OSType(0x4C4E4348), id: 4)
         RegisterEventHotKey(UInt32(kVK_ANSI_E), UInt32(controlKey | shiftKey), hid4,
                             GetApplicationEventTarget(), 0, &explainHotKeyRef)
@@ -310,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     func openConfig() {
         let cfg = loadConfig()
         if configWindow == nil {
-            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 300),
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 440),
                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
             win.title = "Launcher 设置"
             win.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 1)
@@ -367,10 +430,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     var aiResult: String = ""
     var aiLoading = false
+    var aiPrompt = ""
+    struct AIEntry: Codable { var prompt: String; var result: String; var at: Double }
+    func aiHistoryPath() -> String { NSHomeDirectory() + "/Desktop/repo/launcher/ai-history.json" }
+    func loadAIHistory() -> [AIEntry] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: aiHistoryPath())),
+              let list = try? JSONDecoder().decode([AIEntry].self, from: data) else { return [] }
+        return list
+    }
+    func saveAIHistory(_ list: [AIEntry]) {
+        if let data = try? JSONEncoder().encode(Array(list.prefix(100))) {
+            try? data.write(to: URL(fileURLWithPath: aiHistoryPath()))
+        }
+    }
+
     func runAI(prompt: String) {
         let cfg = loadConfig()
         guard !cfg.apiKey.isEmpty else { aiResult = "先 cfg 填 API key"; return }
+        aiPrompt = prompt
         aiLoading = true; aiResult = "生成中…"
+        items = [Item(title: "生成中…", subtitle: "AI 正在生成", action: {})]
         reload()
         var req = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")!)
         req.httpMethod = "POST"
@@ -390,6 +469,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             DispatchQueue.main.async {
                 self?.aiLoading = false
                 self?.aiResult = text
+                if let self, text != "生成失败" {
+                    var hist = self.loadAIHistory()
+                    hist.insert(AIEntry(prompt: prompt, result: text,
+                                        at: Date().timeIntervalSince1970), at: 0)
+                    self.saveAIHistory(hist)
+                }
+                self?.items = [Item(title: String(text.prefix(80)).replacingOccurrences(of: "\n", with: " "),
+                                    subtitle: "回车复制结果", preview: text) { [weak self] in
+                    self?.copyToClipboard(text)
+                }]
                 self?.reload()
             }
         }.resume()
@@ -412,9 +501,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var snippetTitleField: NSTextField?
     var snippetContentView: NSTextView?
     var editingSnippetIndex: Int?
+    var editingNewSnippet = false
     func saveSnippets(_ list: [Snippet]) {
+        let cleaned = list.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let path = NSHomeDirectory() + "/Desktop/repo/launcher/snippets.json"
-        if let data = try? JSONEncoder().encode(list) {
+        if let data = try? JSONEncoder().encode(cleaned) {
             try? data.write(to: URL(fileURLWithPath: path))
         }
     }
@@ -422,10 +513,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         var list = loadSnippets()
         if index == nil {
             list.insert(Snippet(name: "", content: ""), at: 0)
-            saveSnippets(list)
             editingSnippetIndex = 0
+            editingNewSnippet = true
         } else {
             editingSnippetIndex = index
+            editingNewSnippet = false
         }
         let snip = list[editingSnippetIndex ?? 0]
         if snippetEditor == nil {
@@ -458,7 +550,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             snippetEditor = win
         }
         snippetTitleField?.stringValue = snip.name
-        snippetContentView?.string = snip.content
+        if let tv = snippetContentView {
+            let fg = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
+            tv.isRichText = true
+            tv.drawsBackground = true
+            tv.textStorage?.setAttributedString(NSAttributedString(
+                string: snip.content,
+                attributes: [.foregroundColor: fg,
+                             .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)]))
+            tv.textColor = fg
+            tv.insertionPointColor = fg
+            tv.typingAttributes = [.foregroundColor: fg,
+                                   .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)]
+            if let storage = tv.textStorage, storage.length > 0 {
+                storage.addAttribute(.foregroundColor, value: fg,
+                                     range: NSRange(location: 0, length: storage.length))
+            }
+        }
         snippetEditor?.center()
         snippetEditor?.makeKeyAndOrderFront(nil)
         snippetEditor?.makeFirstResponder(snippetTitleField)
@@ -533,26 +641,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self else { return }
             let text = NSPasteboard.general.string(forType: .string) ?? ""
-            var list = self.loadSnippets()
-            list.insert(Snippet(name: "", content: text), at: 0)
-            self.saveSnippets(list)
             self.snippetMode = true
-            self.openSnippetEditor(index: 0)
+            self.openSnippetEditor(index: nil)
+            self.snippetContentView?.string = text
         }
     }
     func persistSnippetEditor() {
         guard let idx = editingSnippetIndex else { return }
+        let name = snippetTitleField?.stringValue ?? ""
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         var list = loadSnippets()
-        guard idx < list.count else { return }
-        list[idx].name = snippetTitleField?.stringValue ?? ""
-        list[idx].content = snippetContentView?.string ?? ""
+        let entry = Snippet(name: name, content: snippetContentView?.string ?? "")
+        if editingNewSnippet {
+            list.insert(entry, at: 0)
+            editingNewSnippet = false
+            editingSnippetIndex = 0
+        } else {
+            guard idx < list.count else { return }
+            list[idx] = entry
+        }
         saveSnippets(list)
     }
     func loadSnippets() -> [Snippet] {
         let path = NSHomeDirectory() + "/Desktop/repo/launcher/snippets.json"
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let list = try? JSONDecoder().decode([Snippet].self, from: data) else { return [] }
-        return list
+        return list.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    struct TrashedSnippet: Codable { var name: String; var content: String; var deletedAt: Double }
+    func trashPath() -> String { NSHomeDirectory() + "/Desktop/repo/launcher/snippets-trash.json" }
+    func loadTrash() -> [TrashedSnippet] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: trashPath())),
+              let list = try? JSONDecoder().decode([TrashedSnippet].self, from: data) else { return [] }
+        let cutoff = Date().timeIntervalSince1970 - 30 * 86400
+        let kept = list.filter { $0.deletedAt > cutoff }
+        if kept.count != list.count { saveTrash(kept) }
+        return kept
+    }
+    func saveTrash(_ list: [TrashedSnippet]) {
+        if let data = try? JSONEncoder().encode(list) {
+            try? data.write(to: URL(fileURLWithPath: trashPath()))
+        }
+    }
+
+    func restorePreviousApp() {
+        if let prev = previousApp, prev.bundleIdentifier != Bundle.main.bundleIdentifier {
+            prev.activate(options: [])
+        }
     }
 
     func hidePanel(restoreFocus: Bool = true) {
@@ -640,8 +776,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         case #selector(NSResponder.insertNewline(_:)): activateSelected(); return true
         case #selector(NSResponder.cancelOperation(_:)): hidePanel(); return true
         case #selector(NSResponder.moveDown(_:)): moveSelection(1); return true
+        case #selector(NSResponder.insertTab(_:)):
+            if previewScroll?.isHidden == false {
+                panel.makeFirstResponder(previewView)
+                return true
+            }
+            return false
         case #selector(NSResponder.moveUp(_:)):
-            if field.stringValue.isEmpty {
+            if field.stringValue.isEmpty && table.selectedRow <= 0 {
                 field.stringValue = "/c "
                 update(query: "/c ")
                 return true
@@ -662,9 +804,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     @objc func activateSelected() {
         let row = table.selectedRow >= 0 ? table.selectedRow : 0
         guard row < items.count else { return }
-        let isCopy = items[row].subtitle.contains("复制")
+        let keepOpen = items[row].subtitle == "回车生成"
         items[row].action()
-        hidePanel(restoreFocus: isCopy)
+        if keepOpen { return }
+        // Restore focus to the previous app unless the action itself
+        // brought another app to the front (e.g. launching an app).
+        let front = NSWorkspace.shared.frontmostApplication
+        let openedOther = front != nil && front!.bundleIdentifier != Bundle.main.bundleIdentifier
+            && front!.bundleIdentifier != previousApp?.bundleIdentifier
+        hidePanel(restoreFocus: !openedOther)
     }
 
     func copyToClipboard(_ s: String) {
@@ -677,6 +825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if !items.isEmpty {
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         }
+        refreshPreview()
     }
 
     func update(query raw: String) {
@@ -732,6 +881,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 ("bt <keyword>", "Chrome tabs", "bt "),
                 ("cb", "Clipboard history", "cb"),
                 ("pq [n]", "Paste queue: paste last n items in order", "pq"),
+                ("quit [app]", "Quit a running app", "quit "),
                 ("; <title>", "Snippets: search by title", ";"),
                 (";;", "Snippets: create new", ";;"),
                 ("j <note>", "Quick note with timestamp", "j "),
@@ -857,9 +1007,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             items = [Item(title: "Launcher 设置", subtitle: "回车打开配置（API key / 模型）") { [weak self] in self?.openConfig() }]
             reload(); return
         }
+        if q == "ai --clear" || q == "/ai --clear" {
+            items = [Item(title: "Clear all AI history", subtitle: "回车清空全部 AI 记录") { [weak self] in
+                self?.saveAIHistory([])
+            }]
+            reload(); return
+        }
+        if q == "ai" || q == "/ai" {
+            let hist = loadAIHistory()
+            items = hist.map { e in
+                Item(title: e.prompt, subtitle: String(e.result.prefix(80)).replacingOccurrences(of: "\n", with: " "),
+                     preview: e.result) { [weak self] in
+                    self?.copyToClipboard(e.result)
+                }
+            }
+            if items.isEmpty {
+                items = [Item(title: "还没有 AI 记录", subtitle: "ai 后面跟问题生成", action: {})]
+            }
+            reload(); return
+        }
         if q.hasPrefix("ai ") || q.hasPrefix("/ai ") {
             let prompt = String(q.dropFirst(q.hasPrefix("/ai ") ? 4 : 3))
-            if aiResult.isEmpty && !aiLoading {
+            if (aiResult.isEmpty && !aiLoading) || prompt != aiPrompt {
                 items = [Item(title: "AI 生成: " + prompt, subtitle: "回车生成") { [weak self] in self?.runAI(prompt: prompt) }]
             } else {
                 let result = aiResult
@@ -873,6 +1042,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         if snippetMode {
             let kw = q.lowercased()
+            if kw == "recovery" || kw.hasPrefix("recovery ") {
+                let trash = loadTrash()
+                items = trash.map { t in
+                    let days = max(0, 30 - Int((Date().timeIntervalSince1970 - t.deletedAt) / 86400))
+                    return Item(title: t.name,
+                                subtitle: "已删除 · 还可恢复 \(days) 天 · 回车恢复") { [weak self] in
+                        guard let self else { return }
+                        var list = self.loadSnippets()
+                        list.insert(Snippet(name: t.name, content: t.content), at: 0)
+                        self.saveSnippets(list)
+                        var tr = self.loadTrash()
+                        tr.removeAll { $0.name == t.name && $0.deletedAt == t.deletedAt }
+                        self.saveTrash(tr)
+                    }
+                }
+                if items.isEmpty {
+                    items = [Item(title: "回收站是空的", subtitle: "删除的 snippet 在这里保留 30 天", action: {})]
+                }
+                table.reloadData()
+                table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                return
+            }
             let all = loadSnippets()
             let filtered = kw.isEmpty ? all : all.filter {
                 fuzzyScore(query: kw, target: ($0.name + " " + $0.content).lowercased()) != nil
@@ -927,6 +1118,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
 
+        if q.lowercased() == "quit" || q.lowercased().hasPrefix("quit ") {
+            let kw = String(q.dropFirst(4)).trimmingCharacters(in: .whitespaces).lowercased()
+            let running = NSWorkspace.shared.runningApplications.filter {
+                $0.activationPolicy == .regular &&
+                $0.bundleIdentifier != Bundle.main.bundleIdentifier &&
+                (kw.isEmpty || ($0.localizedName ?? "").lowercased().contains(kw))
+            }
+            items = running.map { app in
+                Item(title: "Quit \(app.localizedName ?? "?")", subtitle: "回车关闭这个 app") {
+                    app.terminate()
+                }
+            }
+            if items.isEmpty {
+                items = [Item(title: "没有匹配的运行中 app", subtitle: "quit 后面跟 app 名", action: {})]
+            }
+            reload(); return
+        }
         if q.lowercased() == "po" || q.lowercased().hasPrefix("po ") {
             let numStr = String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces)
             let targetIdx = Int(numStr)
@@ -1147,9 +1355,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             end tell
             """
             var tabs: [(win: Int, tab: Int, title: String, url: String)] = []
+            var scriptError = ""
             if let appleScript = NSAppleScript(source: script) {
                 var error: NSDictionary?
                 let result = appleScript.executeAndReturnError(&error)
+                if let error { scriptError = "\(error[NSAppleScript.errorMessage] ?? error)" }
                 if let out = result.stringValue {
                     for line in out.split(separator: "\n") {
                         let parts = line.split(separator: "\t", maxSplits: 3)
@@ -1174,7 +1384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     NSAppleScript(source: jump)?.executeAndReturnError(nil)
                 }
             }
-            if items.isEmpty { items = [Item(title: "没找到标签页", subtitle: "bt + 关键词（Chrome 需在运行）", action: {})] }
+            if items.isEmpty { items = [Item(title: "没找到标签页", subtitle: scriptError.isEmpty ? "bt + 关键词（Chrome 需在运行）" : scriptError, action: {})] }
             table.reloadData()
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             return
@@ -1772,6 +1982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     @objc func urlEditorCopy() {
         if let url = rebuiltURL() { copyToClipboard(url.absoluteString) }
         urlEditor?.orderOut(nil)
+        restorePreviousApp()
     }
 
     func detectURL(_ q: String) -> URL? {
@@ -1835,6 +2046,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 
+    func refreshFocusHint() {
+        let inPreview = panel.firstResponder === previewView
+        previewScroll?.wantsLayer = true
+        previewScroll?.layer?.borderWidth = inPreview ? 2 : 0
+        previewScroll?.layer?.borderColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1).cgColor
+        field.layer?.borderWidth = inPreview ? 0 : 2
+        field.layer?.borderColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 0.6).cgColor
+    }
+
+    func refreshPreview() {
+        let row = table.selectedRow
+        let text = (row >= 0 && row < items.count) ? items[row].preview : ""
+        let show = !text.isEmpty
+        previewScroll?.isHidden = !show
+        if show { previewView?.string = text }
+        var frame = panel.frame
+        let target: CGFloat = show ? 980 : 640
+        if frame.width != target {
+            frame.size.width = target
+            panel.setFrame(frame, display: true)
+        }
+        field.frame.size.width = target - 32
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        refreshPreview()
+        let rows = table.rows(in: table.visibleRect)
+        if rows.length > 0 {
+            table.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<(rows.location + rows.length)),
+                             columnIndexes: IndexSet(integer: 0))
+        }
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("cell")
         var cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView
@@ -1855,7 +2099,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             cell?.addSubview(sub)
         }
         (cell?.viewWithTag(1) as? NSTextField)?.stringValue = items[row].title
-        (cell?.viewWithTag(2) as? NSTextField)?.stringValue = items[row].subtitle
+        let sub = cell?.viewWithTag(2) as? NSTextField
+        sub?.stringValue = items[row].subtitle
+        let instruction = items[row].subtitle.contains("回车") || items[row].subtitle.contains("Cmd+") || items[row].subtitle.contains("Control+")
+        sub?.isHidden = instruction && row != tableView.selectedRow
         return cell
     }
 }
