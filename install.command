@@ -14,7 +14,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>Launcher</string>
 <key>CFBundleIdentifier</key><string>com.johnzhang.launcher</string>
 <key>CFBundleName</key><string>Launcher</string>
-<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleShortVersionString</key><string>1.1.0</string>
 <key>LSUIElement</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>NSAppleEventsUsageDescription</key><string>Launcher reads Chrome tabs and window info.</string>
