@@ -92,6 +92,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         registerHotKey()
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
+            if event.keyCode == 53, self.configWindow?.isKeyWindow == true {
+                self.persistConfig()
+                self.configWindow?.orderOut(nil)
+                self.restorePreviousApp()
+                return nil
+            }
+            if event.keyCode == 53, self.explainWindow?.isKeyWindow == true {
+                self.explainWindow?.orderOut(nil)
+                self.restorePreviousApp()
+                return nil
+            }
             if self.snippetEditor?.isKeyWindow == true && event.keyCode == 53 {
                 let title = (self.snippetTitleField?.stringValue ?? "").trimmingCharacters(in: .whitespaces)
                 if title.isEmpty, let idx = self.editingSnippetIndex {
@@ -177,12 +188,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     func scanApps() {
         let fm = FileManager.default
-        let dirs = ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications",
-                    "/System/Applications/Utilities", "/Applications/Utilities"]
+        let dirs = loadConfig().appFolders.map { NSString(string: $0).expandingTildeInPath }
         var seen = Set<String>()
         for d in dirs {
             guard let list = try? fm.contentsOfDirectory(atPath: d) else { continue }
             for f in list where f.hasSuffix(".app") {
+                if d.hasSuffix("CoreServices") && f != "Finder.app" { continue }
                 let name = String(f.dropLast(4))
                 if seen.insert(name.lowercased()).inserted {
                     let path = d + "/" + f
@@ -381,7 +392,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     func togglePanel() { panel.isVisible ? hidePanel() : showPanel() }
 
     // MARK: - Config & AI small functions
-    struct LauncherConfig: Codable { var apiKey: String = ""; var model: String = "gemini-3.5-flash-lite"; var systemPrompt: String = "You are a small helper. Output only the requested code or text, no explanation, no markdown fences." }
+    struct LauncherConfig: Codable { var apiKey: String = ""; var model: String = "gemini-3.5-flash-lite"; var systemPrompt: String = "You are a small helper. Output only the requested code or text, no explanation, no markdown fences."
+        var appFolders: [String] = ["/Applications", "/System/Applications", "~/Applications",
+                                    "/System/Applications/Utilities", "/Applications/Utilities",
+                                    "/System/Library/CoreServices"]
+        enum CodingKeys: String, CodingKey { case apiKey, model, systemPrompt, appFolders }
+        init() {}
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+            model = try c.decodeIfPresent(String.self, forKey: .model) ?? "gemini-3.5-flash-lite"
+            systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? systemPrompt
+            appFolders = try c.decodeIfPresent([String].self, forKey: .appFolders) ?? appFolders
+        }
+    }
     func loadConfig() -> LauncherConfig {
         let path = dataPath("config.json")
         if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
@@ -396,6 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var configKeyField: NSTextField?
     var configModelField: NSTextField?
     var configPromptView: NSTextView?
+    var configFoldersView: NSTextView?
     func openConfig() {
         let cfg = loadConfig()
         if configWindow == nil {
@@ -404,30 +429,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             win.title = "Launcher 设置"
             win.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 1)
             win.isReleasedWhenClosed = false
+            let tabs = NSTabView(frame: NSRect(x: 12, y: 12, width: 456, height: 416))
+            let aiTab = NSTabViewItem(identifier: "ai"); aiTab.label = "AI"
+            let aiView = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 380))
+            aiTab.view = aiView; tabs.addTabViewItem(aiTab)
+            let appsTab = NSTabViewItem(identifier: "apps"); appsTab.label = "Apps"
+            let appsView = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 380))
+            appsTab.view = appsView; tabs.addTabViewItem(appsTab)
+            win.contentView?.addSubview(tabs)
             func label(_ text: String, _ y: CGFloat) {
                 let l = NSTextField(labelWithString: text)
-                l.frame = NSRect(x: 20, y: y, width: 440, height: 18)
+                l.frame = NSRect(x: 12, y: y, width: 416, height: 18)
                 l.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
                 l.font = NSFont.systemFont(ofSize: 12)
-                win.contentView?.addSubview(l)
+                aiView.addSubview(l)
             }
             func field(_ y: CGFloat, secure: Bool) -> NSTextField {
                 let f: NSTextField = secure ? NSSecureTextField() : NSTextField()
-                f.frame = NSRect(x: 20, y: y, width: 440, height: 32)
+                f.frame = NSRect(x: 12, y: y, width: 416, height: 32)
                 f.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
                 f.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
                 f.backgroundColor = NSColor(red: 0.235, green: 0.220, blue: 0.212, alpha: 1)
                 f.isBordered = false; f.drawsBackground = true
                 f.delegate = self
-                win.contentView?.addSubview(f)
+                aiView.addSubview(f)
                 return f
             }
-            label("AI API KEY（Gemini）", 395)
-            configKeyField = field(360, secure: true)
-            label("模型", 325)
-            configModelField = field(290, secure: false)
-            label("系统提示（上下文，自己改）", 255)
-            let pscroll = NSScrollView(frame: NSRect(x: 20, y: 140, width: 440, height: 105))
+            label("AI API KEY", 345)
+            configKeyField = field(310, secure: true)
+            label("Model", 275)
+            configModelField = field(240, secure: false)
+            label("System prompt", 205)
+            let pscroll = NSScrollView(frame: NSRect(x: 12, y: 90, width: 416, height: 105))
             let ptv = NSTextView(frame: pscroll.bounds)
             ptv.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
             ptv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
@@ -435,23 +468,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             ptv.delegate = self
             pscroll.documentView = ptv
             pscroll.hasVerticalScroller = true
-            win.contentView?.addSubview(pscroll)
+            aiView.addSubview(pscroll)
             configPromptView = ptv
-            label("主题 Gruvbox · Launcher 双击 Command · Snippet 输入 ; 或 Control+Y · 存片段 Control+Shift+Y", 110)
-            label("自动保存，关窗口即可", 85)
+            label("Auto-saves. Close the window when done.", 60)
+            let fl = NSTextField(labelWithString: "App folders, one per line")
+            fl.frame = NSRect(x: 12, y: 345, width: 416, height: 18)
+            fl.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
+            fl.font = NSFont.systemFont(ofSize: 12)
+            appsView.addSubview(fl)
+            let fscroll = NSScrollView(frame: NSRect(x: 12, y: 90, width: 416, height: 245))
+            let ftv = NSTextView(frame: fscroll.bounds)
+            ftv.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+            ftv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
+            ftv.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
+            ftv.delegate = self
+            fscroll.documentView = ftv
+            fscroll.hasVerticalScroller = true
+            appsView.addSubview(fscroll)
+            configFoldersView = ftv
+            let fh = NSTextField(labelWithString: "Changes apply next launch. CoreServices only contributes Finder.")
+            fh.frame = NSRect(x: 12, y: 60, width: 416, height: 18)
+            fh.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
+            fh.font = NSFont.systemFont(ofSize: 12)
+            appsView.addSubview(fh)
+            win.center()
             configWindow = win
         }
         configKeyField?.stringValue = cfg.apiKey
         configModelField?.stringValue = cfg.model
         configPromptView?.string = cfg.systemPrompt
-        configWindow?.center()
+        configFoldersView?.string = cfg.appFolders.joined(separator: "\n")
+        if panel.isVisible, let win = configWindow {
+            var frame = win.frame
+            frame.origin.x = panel.frame.origin.x
+            frame.origin.y = panel.frame.maxY - frame.height
+            win.setFrame(frame, display: false)
+        }
+        NSApp.activate(ignoringOtherApps: true)
         configWindow?.makeKeyAndOrderFront(nil)
+        configWindow?.orderFrontRegardless()
     }
     func persistConfig() {
         var cfg = loadConfig()
         cfg.apiKey = configKeyField?.stringValue ?? cfg.apiKey
         cfg.model = configModelField?.stringValue ?? cfg.model
         cfg.systemPrompt = configPromptView?.string ?? cfg.systemPrompt
+        if let folders = configFoldersView?.string {
+            cfg.appFolders = folders.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
         saveConfig(cfg)
     }
     var aiResult: String = ""
