@@ -25,6 +25,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var cmdWasDown = false
     var translateCache: [String: (translated: String, source: String)] = [:]
     var debounceTimer: Timer?
+    var chromeTabsCache: [(win: Int, tab: Int, title: String, url: String)] = []
+    var chromeTabsCacheAt: Date?
+    var chromeTabsError = ""
+    var chromeTabsLoading = false
     var eventTap: CFMachPort?
     var previousInputSourceID: String?
     var previousApp: NSRunningApplication?
@@ -1536,36 +1540,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
         if q.lowercased() == "bt" || q.lowercased().hasPrefix("bt ") {
             let kw = String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces).lowercased()
-            let script = """
-            tell application "Google Chrome"
-                set out to ""
-                set wi to 0
-                repeat with w in windows
-                    set wi to wi + 1
-                    set ti to 0
-                    repeat with t in tabs of w
-                        set ti to ti + 1
-                        set out to out & wi & "\t" & ti & "\t" & (title of t) & "\t" & (URL of t) & "\n"
-                    end repeat
-                end repeat
-                return out
-            end tell
-            """
-            var tabs: [(win: Int, tab: Int, title: String, url: String)] = []
-            var scriptError = ""
-            if let appleScript = NSAppleScript(source: script) {
-                var error: NSDictionary?
-                let result = appleScript.executeAndReturnError(&error)
-                if let error { scriptError = "\(error[NSAppleScript.errorMessage] ?? error)" }
-                if let out = result.stringValue {
-                    for line in out.split(separator: "\n") {
-                        let parts = line.split(separator: "\t", maxSplits: 3)
-                        if parts.count == 4, let wi = Int(parts[0]), let ti = Int(parts[1]) {
-                            tabs.append((wi, ti, String(parts[2]), String(parts[3])))
+            let stale = chromeTabsCacheAt.map { Date().timeIntervalSince($0) > 2 } ?? true
+            if stale && !chromeTabsLoading {
+                chromeTabsLoading = true
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let script = """
+                    tell application "Google Chrome"
+                        set out to ""
+                        set wi to 0
+                        repeat with w in windows
+                            set wi to wi + 1
+                            set ti to 0
+                            repeat with t in tabs of w
+                                set ti to ti + 1
+                                set out to out & wi & "\t" & ti & "\t" & (title of t) & "\t" & (URL of t) & "\n"
+                            end repeat
+                        end repeat
+                        return out
+                    end tell
+                    """
+                    var tabs: [(win: Int, tab: Int, title: String, url: String)] = []
+                    var scriptError = ""
+                    if let appleScript = NSAppleScript(source: script) {
+                        var error: NSDictionary?
+                        let result = appleScript.executeAndReturnError(&error)
+                        if let error { scriptError = "\(error[NSAppleScript.errorMessage] ?? error)" }
+                        if let out = result.stringValue {
+                            for line in out.split(separator: "\n") {
+                                let parts = line.split(separator: "\t", maxSplits: 3)
+                                if parts.count == 4, let wi = Int(parts[0]), let ti = Int(parts[1]) {
+                                    tabs.append((wi, ti, String(parts[2]), String(parts[3])))
+                                }
+                            }
+                        }
+                    }
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.chromeTabsCache = tabs
+                        self.chromeTabsError = scriptError
+                        self.chromeTabsCacheAt = Date()
+                        self.chromeTabsLoading = false
+                        if self.field.stringValue.lowercased().hasPrefix("bt") {
+                            self.update(query: self.field.stringValue)
                         }
                     }
                 }
             }
+            let tabs = chromeTabsCache
             let filtered = kw.isEmpty ? tabs : tabs.filter {
                 fuzzyScore(query: kw, target: ($0.title + " " + $0.url).lowercased()) != nil
             }
@@ -1581,7 +1602,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     NSAppleScript(source: jump)?.executeAndReturnError(nil)
                 }
             }
-            if items.isEmpty { items = [Item(title: "没找到标签页", subtitle: scriptError.isEmpty ? "bt + 关键词（Chrome 需在运行）" : scriptError, action: {})] }
+            if items.isEmpty {
+                items = [Item(title: chromeTabsLoading ? "Loading tabs..." : "没找到标签页",
+                              subtitle: chromeTabsError.isEmpty ? "bt + 关键词（Chrome 需在运行）" : chromeTabsError,
+                              action: {})]
+            }
             table.reloadData()
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             return
