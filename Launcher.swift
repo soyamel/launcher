@@ -89,6 +89,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let mainMenu = NSMenu()
         mainMenu.addItem(editItem)
         NSApp.mainMenu = mainMenu
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.configWindow?.isVisible == true,
+                  event.modifierFlags.contains(.command),
+                  [30, 33].contains(event.keyCode)
+                    || ["[", "]", "{", "}"].contains(event.charactersIgnoringModifiers ?? ""),
+                  let tabs = self.configTabs else { return }
+            DispatchQueue.main.async {
+                let count = tabs.numberOfTabViewItems
+                let cur = tabs.selectedTabViewItem.map { tabs.indexOfTabViewItem($0) } ?? 0
+                let prev = event.keyCode == 33
+                    || ["[", "{"].contains(event.charactersIgnoringModifiers ?? "")
+                let next = prev ? (cur - 1 + count) % count : (cur + 1) % count
+                tabs.selectTabViewItem(at: next)
+            }
+        }
         scanApps()
         startClipboardWatcher()
         startAutoUpdateWatcher()
@@ -96,6 +111,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         registerHotKey()
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
+            if self.configWindow?.isVisible == true,
+               event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control),
+               [30, 33].contains(event.keyCode)
+                 || ["[", "]", "{", "}"].contains(event.charactersIgnoringModifiers ?? ""),
+               let tabs = self.configTabs {
+                let count = tabs.numberOfTabViewItems
+                let cur = tabs.selectedTabViewItem.map { tabs.indexOfTabViewItem($0) } ?? 0
+                let prev = event.keyCode == 33
+                    || ["[", "{"].contains(event.charactersIgnoringModifiers ?? "")
+                let next = prev ? (cur - 1 + count) % count : (cur + 1) % count
+                tabs.selectTabViewItem(at: next)
+                return nil
+            }
             if event.keyCode == 53, self.configWindow?.isKeyWindow == true {
                 self.persistConfig()
                 self.configWindow?.orderOut(nil)
@@ -425,6 +453,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var configModelField: NSTextField?
     var configPromptView: NSTextView?
     var configFoldersView: NSTextView?
+    var configLayoutsView: NSTextView?
+    var configTabs: NSTabView?
     func openConfig() {
         let cfg = loadConfig()
         if configWindow == nil {
@@ -437,10 +467,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let aiTab = NSTabViewItem(identifier: "ai"); aiTab.label = "AI"
             let aiView = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 380))
             aiTab.view = aiView; tabs.addTabViewItem(aiTab)
+            let layoutsTab = NSTabViewItem(identifier: "layouts"); layoutsTab.label = "Layouts"
+            let layoutsView = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 380))
+            layoutsTab.view = layoutsView
             let appsTab = NSTabViewItem(identifier: "apps"); appsTab.label = "Apps"
             let appsView = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 380))
-            appsTab.view = appsView; tabs.addTabViewItem(appsTab)
+            appsTab.view = appsView; tabs.addTabViewItem(appsTab); tabs.addTabViewItem(layoutsTab)
             win.contentView?.addSubview(tabs)
+            configTabs = tabs
             func label(_ text: String, _ y: CGFloat) {
                 let l = NSTextField(labelWithString: text)
                 l.frame = NSRect(x: 12, y: y, width: 416, height: 18)
@@ -495,13 +529,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             fh.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
             fh.font = NSFont.systemFont(ofSize: 12)
             appsView.addSubview(fh)
+            let ll = NSTextField(labelWithString: "Layouts JSON: name + app slots (x/y/w/h as 0-1 fractions)")
+            ll.frame = NSRect(x: 12, y: 345, width: 416, height: 18)
+            ll.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
+            ll.font = NSFont.systemFont(ofSize: 12)
+            layoutsView.addSubview(ll)
+            let lscroll = NSScrollView(frame: NSRect(x: 12, y: 90, width: 416, height: 245))
+            let ltv = NSTextView(frame: lscroll.bounds)
+            ltv.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            ltv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
+            ltv.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
+            ltv.delegate = self
+            lscroll.documentView = ltv
+            lscroll.hasVerticalScroller = true
+            layoutsView.addSubview(lscroll)
+            configLayoutsView = ltv
+            let lh = NSTextField(labelWithString: "Auto-saves when valid JSON. Used by lo <name>.")
+            lh.frame = NSRect(x: 12, y: 60, width: 416, height: 18)
+            lh.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
+            lh.font = NSFont.systemFont(ofSize: 12)
+            layoutsView.addSubview(lh)
             win.center()
             configWindow = win
+        }
+        if configTabs == nil {
+            configTabs = configWindow?.contentView?.subviews.first { $0 is NSTabView } as? NSTabView
         }
         configKeyField?.stringValue = cfg.apiKey
         configModelField?.stringValue = cfg.model
         configPromptView?.string = cfg.systemPrompt
         configFoldersView?.string = cfg.appFolders.joined(separator: "\n")
+        configLayoutsView?.string = (try? String(contentsOfFile: dataPath("layouts.json"), encoding: .utf8)) ?? "[]"
         if panel.isVisible, let win = configWindow {
             var frame = win.frame
             frame.origin.x = panel.frame.origin.x
@@ -509,8 +567,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             win.setFrame(frame, display: false)
         }
         NSApp.activate(ignoringOtherApps: true)
+        configWindow?.level = .floating
         configWindow?.makeKeyAndOrderFront(nil)
         configWindow?.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            NSApp.activate(ignoringOtherApps: true)
+            self?.configWindow?.makeKeyAndOrderFront(nil)
+            self?.configWindow?.makeFirstResponder(self?.configTabs)
+        }
     }
     func persistConfig() {
         var cfg = loadConfig()
@@ -521,6 +585,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             cfg.appFolders = folders.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         }
         saveConfig(cfg)
+        if let text = configLayoutsView?.string,
+           let data = text.data(using: .utf8),
+           (try? JSONSerialization.jsonObject(with: data)) != nil {
+            try? data.write(to: URL(fileURLWithPath: dataPath("layouts.json")))
+        }
     }
     var aiResult: String = ""
     var aiLoading = false
