@@ -2,389 +2,8 @@ import AppKit
 import Carbon
 import ApplicationServices
 import CoreServices
-import SQLite3
 
-struct Item {
-    var title: String
-    var subtitle: String
-    var preview = ""
-    var opensDestination = false
-    var action: () -> Void
-}
-
-private struct CodexThread {
-    let url: URL
-    let title: String
-    let project: String
-
-    static func active() -> [Self]? {
-        let home = ProcessInfo.processInfo.environment["CODEX_HOME"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? NSHomeDirectory() + "/.codex"
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: home) else { return nil }
-
-        func database(_ prefix: String) -> URL? {
-            let version = files.compactMap { name -> Int? in
-                guard name.hasPrefix(prefix), name.hasSuffix(".sqlite") else { return nil }
-                return Int(name.dropFirst(prefix.count).dropLast(".sqlite".count))
-            }.max()
-            return version.map { URL(fileURLWithPath: "\(home)/\(prefix)\($0).sqlite") }
-        }
-
-        guard let history = database("thread_history_"), let state = database("state_"),
-              let logs = database("logs_") else { return nil }
-        var db: OpaquePointer?
-        defer { sqlite3_close(db) }
-        guard sqlite3_open_v2(history.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
-            return nil
-        }
-        sqlite3_busy_timeout(db, 200)
-
-        func attach(_ url: URL, as schema: String) -> Bool {
-            let uri = (url.absoluteString + "?mode=ro").replacingOccurrences(of: "'", with: "''")
-            return sqlite3_exec(db, "ATTACH DATABASE '\(uri)' AS \(schema)", nil, nil, nil) == SQLITE_OK
-        }
-
-        guard attach(state, as: "state"), attach(logs, as: "runtime") else { return nil }
-        let sql = """
-            SELECT threads.id, coalesce(nullif(threads.name, ''), threads.title), threads.cwd,
-                   turns.started_at, owner.process_uuid, owner.ts
-            FROM thread_turns AS turns
-            JOIN state.threads AS threads ON threads.id = turns.thread_id
-            LEFT JOIN runtime.logs AS owner ON owner.id = (
-                SELECT l.id FROM runtime.logs AS l
-                WHERE l.thread_id = turns.thread_id AND l.ts >= turns.started_at AND l.process_uuid LIKE 'pid:%'
-                ORDER BY l.ts DESC, l.ts_nanos DESC, l.id DESC LIMIT 1
-            )
-            WHERE turns.status = 'inProgress' AND threads.archived = 0
-              AND turns.rollout_ordinal = (
-                  SELECT max(last.rollout_ordinal) FROM thread_turns AS last WHERE last.thread_id = turns.thread_id
-              )
-            ORDER BY turns.started_at DESC
-            """
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
-
-        func string(at column: Int32) -> String {
-            sqlite3_column_text(statement, column).map { String(cString: $0) } ?? ""
-        }
-
-        let now = Int64(Date().timeIntervalSince1970)
-        var threads: [Self] = []
-        var result = sqlite3_step(statement)
-        while result == SQLITE_ROW {
-            let started = sqlite3_column_int64(statement, 3)
-            let lastActivity = sqlite3_column_int64(statement, 5)
-            if let url = threadURL(string(at: 0)), isRunning(owner: string(at: 4), started: started,
-                                                           lastActivity: lastActivity, now: now) {
-                let title = string(at: 1).split(whereSeparator: \.isNewline).first.map(String.init) ?? "Codex 对话"
-                let project = (string(at: 2) as NSString).lastPathComponent
-                threads.append(Self(url: url, title: title, project: project))
-            }
-            result = sqlite3_step(statement)
-        }
-        return result == SQLITE_DONE ? threads : nil
-    }
-
-    static func threadURL(_ id: String) -> URL? {
-        guard UUID(uuidString: id) != nil else { return nil }
-        return URL(string: "codex://threads/\(id.lowercased())")
-    }
-
-    static func open(_ thread: URL?) {
-        let workspace = NSWorkspace.shared
-        let scheme = URL(string: "codex://threads")!
-        guard let desktop = workspace.urlForApplication(withBundleIdentifier: "com.openai.codex")
-            ?? workspace.urlForApplication(toOpen: scheme) else {
-            NSSound.beep()
-            return
-        }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        if let thread {
-            workspace.open([thread], withApplicationAt: desktop, configuration: configuration)
-        } else {
-            workspace.openApplication(at: desktop, configuration: configuration)
-        }
-    }
-
-    private static func isRunning(owner: String, started: Int64, lastActivity: Int64, now: Int64) -> Bool {
-        guard started > 0 else { return false }
-        let parts = owner.split(separator: ":", maxSplits: 2)
-        guard parts.count == 3, parts[0] == "pid", let pid = Int32(parts[1]), pid > 0 else {
-            return now - started < 15
-        }
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size {
-            // A reused PID starts after the turn it originally owned.
-            return info.pbi_status != SZOMB && Int64(info.pbi_start_tvsec) <= started
-        }
-        return (kill(pid, 0) == 0 || errno == EPERM) && now - lastActivity < 120
-    }
-}
-
-private struct AgentStatus: Decodable {
-    let source: String
-    let state: String
-    let cwd: String
-    let at: Double
-    let link: String?
-
-    var isCodex: Bool { source.lowercased() == "codex" }
-
-    var destination: URL? {
-        guard let link, !link.isEmpty else { return nil }
-        guard isCodex else { return URL(string: link) }
-        if let url = URL(string: link), url.scheme == "codex", url.host == "threads" {
-            return CodexThread.threadURL(url.lastPathComponent)
-        }
-        let oldCodexPrefix = "https://chatgpt.com/s/cx_"
-        guard link.hasPrefix(oldCodexPrefix) else { return CodexThread.threadURL(link) }
-        let id = Array(link.dropFirst(oldCodexPrefix.count))
-        guard id.count == 32 else { return nil }
-        let ranges = [0..<8, 8..<12, 12..<16, 16..<20, 20..<32]
-        return CodexThread.threadURL(ranges.map { String(id[$0]) }.joined(separator: "-"))
-    }
-}
-
-private struct ChromeTab: Codable {
-    let id: Int
-    let title: String
-    let url: String
-
-    struct Snapshot: Codable {
-        var tabs: [ChromeTab] = []
-        var error = ""
-    }
-
-    private struct FocusResult: Codable {
-        var title = ""
-        var bounds: NSRect?
-        var error = ""
-    }
-
-    static func workerIfNeeded() {
-        let args = CommandLine.arguments
-        if args.count == 2, args[1] == "--read-chrome-tabs" {
-            writeAndExit(readTabs())
-        }
-        if args.count == 3, args[1] == "--focus-chrome-tab", let id = Int(args[2]), id > 0 {
-            writeAndExit(focusTab(id))
-        }
-    }
-
-    private static func writeAndExit<T: Encodable>(_ value: T) -> Never {
-        guard let data = try? JSONEncoder().encode(value) else { exit(1) }
-        FileHandle.standardOutput.write(data)
-        exit(0)
-    }
-
-    // The signed launcher runs AppleScript on a separate process's main thread.
-    private static func request<T: Decodable>(_ arguments: [String]) -> T? {
-        let process = Process()
-        process.executableURL = Bundle.main.executableURL
-        process.arguments = arguments
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return nil }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        return try? JSONDecoder().decode(T.self, from: data)
-    }
-
-    static func snapshot() -> Snapshot {
-        request(["--read-chrome-tabs"]) ?? Snapshot(error: "无法读取 Chrome 标签页")
-    }
-
-    private static var application: NSRunningApplication? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first
-    }
-
-    private static var scriptPath: String? {
-        application?.bundleURL?.path.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-    }
-
-    private static func readTabs() -> Snapshot {
-        guard let scriptPath else { return Snapshot(error: "Chrome 需在运行") }
-        let source = """
-            with timeout of 4 seconds
-                tell application "\(scriptPath)"
-                    set tabList to {}
-                    repeat with w in windows
-                        repeat with tabRecord in (get properties of every tab of w)
-                            set currentTab to contents of tabRecord
-                            set tabTitle to ""
-                            set tabURL to ""
-                            try
-                                set tabTitle to title of currentTab
-                            end try
-                            try
-                                set tabURL to URL of currentTab
-                            end try
-                            set end of tabList to {id of currentTab, tabTitle, tabURL}
-                        end repeat
-                    end repeat
-                    return tabList
-                end tell
-            end timeout
-            """
-        var error: NSDictionary?
-        let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
-        if let error { return Snapshot(error: error[NSAppleScript.errorMessage] as? String ?? "无法读取 Chrome 标签页") }
-        guard let result, result.numberOfItems > 0 else { return Snapshot() }
-        let tabs = (1...result.numberOfItems).compactMap { index -> Self? in
-            guard let tab = result.atIndex(index), let idText = tab.atIndex(1)?.stringValue,
-                  let id = Int(idText) else { return nil }
-            return Self(id: id, title: tab.atIndex(2)?.stringValue ?? "", url: tab.atIndex(3)?.stringValue ?? "")
-        }
-        return Snapshot(tabs: tabs)
-    }
-
-    private static func focusTab(_ id: Int) -> FocusResult {
-        guard let scriptPath else { return FocusResult(error: "Chrome 已退出。") }
-        let source = """
-            with timeout of 4 seconds
-                tell application "\(scriptPath)"
-                    repeat with browserID in (id of every window)
-                        set targetWindow to window id (contents of browserID)
-                        set tabIDs to id of every tab of targetWindow
-                        repeat with i from 1 to (count of tabIDs)
-                            if (item i of tabIDs as text) is "\(id)" then
-                                if minimized of targetWindow then set minimized of targetWindow to false
-                                set active tab index of targetWindow to i
-                                if (id of active tab of targetWindow as text) is not "\(id)" then return {}
-                                set index of targetWindow to 1
-                                activate
-                                set {leftEdge, topEdge, rightEdge, bottomEdge} to (bounds of targetWindow as list)
-                                return {name of targetWindow, {leftEdge, topEdge, rightEdge, bottomEdge}}
-                            end if
-                        end repeat
-                    end repeat
-                    return {}
-                end tell
-            end timeout
-            """
-        var error: NSDictionary?
-        let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
-        if let error { return FocusResult(error: error[NSAppleScript.errorMessage] as? String ?? "Chrome 未能聚焦。") }
-        guard let result, let title = result.atIndex(1)?.stringValue, let bounds = result.atIndex(2),
-              bounds.numberOfItems == 4 else { return FocusResult(error: "标签页已关闭或移动，请重新搜索。") }
-        let points = (1...4).map { CGFloat(bounds.atIndex($0)?.int32Value ?? 0) }
-        let rect = NSRect(x: points[0], y: points[1], width: points[2] - points[0], height: points[3] - points[1])
-        return FocusResult(title: title, bounds: rect)
-    }
-
-    func focus() {
-        guard let chrome = Self.application else { Self.showFocusError("Chrome 已退出。"); return }
-        if #available(macOS 14, *) { NSApp.yieldActivation(to: chrome) }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result: FocusResult = Self.request(["--focus-chrome-tab", String(id)])
-                ?? FocusResult(error: "Chrome 未能响应切换请求。")
-            guard result.error.isEmpty else {
-                DispatchQueue.main.async { Self.showFocusError(result.error) }
-                return
-            }
-            DispatchQueue.main.async {
-                chrome.activate(options: [])
-                DispatchQueue.global(qos: .userInitiated).async {
-                    Self.raiseWindow(result, pid: chrome.processIdentifier)
-                }
-            }
-        }
-    }
-
-    private static func raiseWindow(_ target: FocusResult, pid: pid_t) {
-        let chrome = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(chrome, 0.2)
-        func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-            var value: CFTypeRef?
-            return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
-        }
-        guard let windows = attribute(chrome, kAXWindowsAttribute) as? [AXUIElement] else { return }
-        let geometryMatches = windows.filter { window in
-            guard let target = target.bounds,
-                  let position = attribute(window, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
-                  let size = attribute(window, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return false }
-            var origin = CGPoint.zero
-            var dimensions = CGSize.zero
-            guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
-                  AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return false }
-            return abs(origin.x - target.minX) <= 3 && abs(origin.y - target.minY) <= 3
-                && abs(dimensions.width - target.width) <= 3 && abs(dimensions.height - target.height) <= 3
-        }
-        let candidates = geometryMatches.isEmpty ? windows : geometryMatches
-        let titleMatches = candidates.filter { attribute($0, kAXTitleAttribute) as? String == target.title }
-        guard let window = titleMatches.count == 1 ? titleMatches.first
-            : (geometryMatches.count == 1 ? geometryMatches.first : nil) else { return }
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
-        AXUIElementSetAttributeValue(chrome, kAXFocusedWindowAttribute as CFString, window)
-    }
-
-    private static func showFocusError(_ details: String) {
-        let alert = NSAlert()
-        alert.messageText = "无法切换到 Chrome 标签页"
-        alert.informativeText = details
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
-    }
-}
-
-private final class ResultCell: NSTableCellView {
-    static let textInset: CGFloat = 10
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let subtitleLabel = NSTextField(labelWithString: "")
-
-    override var isFlipped: Bool { true }
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        titleLabel.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-        subtitleLabel.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
-        for label in [titleLabel, subtitleLabel] {
-            label.maximumNumberOfLines = 1
-            label.lineBreakMode = .byTruncatingTail
-            addSubview(label)
-        }
-    }
-
-    required init?(coder: NSCoder) { fatalError("ResultCell is created in code") }
-
-    func configure(with item: Item, isSelected: Bool) {
-        titleLabel.stringValue = item.title
-        subtitleLabel.stringValue = item.subtitle
-        titleLabel.font = item.title.hasPrefix("= ")
-            ? .monospacedSystemFont(ofSize: 16, weight: .medium)
-            : .systemFont(ofSize: 15, weight: .medium)
-        let isPathOrURL = item.subtitle.hasPrefix("/") || item.subtitle.hasPrefix("http://")
-            || item.subtitle.hasPrefix("https://")
-        subtitleLabel.font = isPathOrURL
-            ? .monospacedSystemFont(ofSize: 12, weight: .regular)
-            : .systemFont(ofSize: 12)
-        subtitleLabel.lineBreakMode = isPathOrURL ? .byTruncatingMiddle : .byTruncatingTail
-        let instruction = item.subtitle.contains("回车") || item.subtitle.contains("Cmd+")
-            || item.subtitle.contains("Control+")
-        subtitleLabel.isHidden = item.subtitle.isEmpty || (instruction && !isSelected)
-        needsLayout = true
-    }
-
-    override func layout() {
-        super.layout()
-        let titleHeight: CGFloat = 20
-        let subtitleHeight: CGFloat = 16
-        let spacing: CGFloat = 2
-        let width = max(0, bounds.width - 2 * Self.textInset)
-        let height = titleHeight + (subtitleLabel.isHidden ? 0 : spacing + subtitleHeight)
-        let top = floor((bounds.height - height) / 2)
-        titleLabel.frame = NSRect(x: Self.textInset, y: top, width: width, height: titleHeight)
-        subtitleLabel.frame = NSRect(x: Self.textInset, y: top + titleHeight + spacing,
-                                     width: width, height: subtitleHeight)
-    }
-}
+struct Item { var title: String; var subtitle: String; var preview: String = ""; var action: () -> Void }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSTextViewDelegate {
     func windowDidResignKey(_ notification: Notification) {
@@ -392,11 +11,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     var panel: NSPanel!
     var field: NSTextField!
-    private let searchBackground = NSView()
-    private let panelInset: CGFloat = 16
-    private let preferredListWidth: CGFloat = 608
-    private let preferredPreviewWidth: CGFloat = 324
-    private var compactPanelWidth: CGFloat { preferredListWidth + 2 * panelInset }
     var table: NSTableView!
     var listScroll: NSScrollView!
     var previewScroll: NSScrollView!
@@ -411,14 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var cmdWasDown = false
     var translateCache: [String: (translated: String, source: String)] = [:]
     var debounceTimer: Timer?
-    private var chromeTabLoad: DispatchWorkItem?
-    private var chromeTabSnapshot: ChromeTab.Snapshot?
-    private var chromeTabReadInProgress = false
-    private var chromeTabReadForSearch = false
-    private var chromeTabOpenWhenReady: String?
-    private var chromeTabResultIDs: [Int] = []
-    private var chromeTabResultQuery: String?
-    private var agentStatusRequest: UUID?
     var eventTap: CFMachPort?
     var previousInputSourceID: String?
     var previousApp: NSRunningApplication?
@@ -576,7 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func buildPanel() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: compactPanelWidth, height: 420),
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
                         styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
         panel.titlebarAppearsTransparent = true
         panel.titleVisibility = .hidden
@@ -588,30 +194,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         panel.isMovableByWindowBackground = true
         panel.delegate = self
 
-        searchBackground.frame = NSRect(x: panelInset, y: 356, width: preferredListWidth, height: 48)
-        searchBackground.wantsLayer = true
-        searchBackground.layer?.backgroundColor = NSColor(red: 0.235, green: 0.220, blue: 0.212, alpha: 1).cgColor
-        searchBackground.layer?.cornerRadius = 6
-        panel.contentView?.addSubview(searchBackground)
-
-        field = NSTextField(frame: searchBackground.bounds.insetBy(dx: ResultCell.textInset, dy: 0))
-        field.autoresizingMask = [.width]
+        field = NSTextField(frame: NSRect(x: 16, y: 356, width: 608, height: 48))
         field.font = NSFont.monospacedSystemFont(ofSize: 24, weight: .regular)
         field.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1) // #ebdbb2
+        field.backgroundColor = NSColor(red: 0.235, green: 0.220, blue: 0.212, alpha: 1) // #3c3836
         field.isBordered = false
-        field.drawsBackground = false
+        field.drawsBackground = true
         field.placeholderString = "Search"
         field.delegate = self
         field.focusRingType = .none
-        searchBackground.addSubview(field)
+        field.wantsLayer = true
+        panel.contentView?.addSubview(field)
 
-        let scroll = NSScrollView(frame: NSRect(x: panelInset, y: panelInset, width: preferredListWidth, height: 328))
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 16, width: 608, height: 328))
         table = NSTableView(frame: scroll.bounds)
-        table.autoresizingMask = [.width]
-        table.style = .plain
-        table.intercellSpacing.width = 0
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
-        col.width = preferredListWidth
+        col.width = 600
         table.addTableColumn(col)
         table.headerView = nil
         table.dataSource = self
@@ -626,22 +224,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         scroll.hasVerticalScroller = true
         panel.contentView?.addSubview(scroll)
         listScroll = scroll
-        previewScroll = NSScrollView(frame: NSRect(x: compactPanelWidth, y: panelInset,
-                                                  width: preferredPreviewWidth, height: 328))
+        previewScroll = NSScrollView(frame: NSRect(x: 640, y: 16, width: 324, height: 328))
         previewView = NSTextView(frame: previewScroll.bounds)
         previewView.isEditable = false
-        previewView.font = NSFont.systemFont(ofSize: 14)
+        previewView.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         previewView.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
         previewView.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
-        previewView.textContainerInset = NSSize(width: 14, height: 12)
-        previewView.isVerticallyResizable = true
-        previewView.isHorizontallyResizable = false
-        previewView.autoresizingMask = [.width]
-        previewView.textContainer?.widthTracksTextView = true
-        previewView.textContainer?.lineFragmentPadding = 0
-        let previewParagraph = NSMutableParagraphStyle()
-        previewParagraph.lineSpacing = 3
-        previewView.defaultParagraphStyle = previewParagraph
+        previewView.textContainerInset = NSSize(width: 10, height: 10)
         previewScroll.documentView = previewView
         previewScroll.hasVerticalScroller = true
         previewScroll.isHidden = true
@@ -738,6 +327,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             handler(event)
             return event
         }
+        // Any real key press between taps cancels the double-tap
+        // (e.g. two quick Cmd+V must not summon the panel).
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
+            self?.lastCmdTap = nil
+            self?.cmdDownTime = nil
+        }
     }
 
 
@@ -812,20 +407,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             label("模型", 325)
             configModelField = field(290, secure: false)
             label("系统提示（上下文，自己改）", 255)
-            let pscroll = NSScrollView(frame: NSRect(x: 20, y: 140, width: 440, height: 112))
+            let pscroll = NSScrollView(frame: NSRect(x: 20, y: 140, width: 440, height: 105))
             let ptv = NSTextView(frame: pscroll.bounds)
             ptv.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
             ptv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
             ptv.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
-            ptv.textContainerInset = NSSize(width: 8, height: 8)
             ptv.delegate = self
             pscroll.documentView = ptv
             pscroll.hasVerticalScroller = true
             win.contentView?.addSubview(pscroll)
             configPromptView = ptv
-            label("主题 Gruvbox · Launcher 双击 Command", 110)
-            label("Snippet 输入 ; 或 Control+Y · 存片段 Control+Shift+Y", 90)
-            label("自动保存，关窗口即可", 62)
+            label("主题 Gruvbox · Launcher 双击 Command · Snippet 输入 ; 或 Control+Y · 存片段 Control+Shift+Y", 110)
+            label("自动保存，关窗口即可", 85)
             configWindow = win
         }
         configKeyField?.stringValue = cfg.apiKey
@@ -1140,8 +733,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func hidePanel(restoreFocus: Bool = true) {
-        clearChromeTabSearch()
-        agentStatusRequest = nil
         snippetMode = false
         snippetViaSemicolon = false
         field.placeholderString = "Search"
@@ -1183,8 +774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     func showPanel() {
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
-            let width = min(compactPanelWidth, f.width)
-            panel.setFrameOrigin(NSPoint(x: f.midX - width / 2, y: f.midY - 80))
+            panel.setFrameOrigin(NSPoint(x: f.midX - 320, y: f.midY - 80))
         }
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
@@ -1209,7 +799,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             field.stringValue = ""
         }
         update(query: field.stringValue)
-        layoutPanel(showPreview: !previewScroll.isHidden)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
@@ -1256,16 +845,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     @objc func activateSelected() {
         let row = table.selectedRow >= 0 ? table.selectedRow : 0
         guard row < items.count else { return }
-        let item = items[row]
-        if Self.isChromeTabSearch(lastQuery), !item.opensDestination {
-            if chromeTabLoad != nil || chromeTabReadInProgress { chromeTabOpenWhenReady = lastQuery }
-            return
-        }
-        if item.opensDestination {
-            hidePanel(restoreFocus: false)
-            item.action()
-            return
-        }
         let keepOpen = items[row].subtitle == "回车生成"
         items[row].action()
         if keepOpen { return }
@@ -1290,152 +869,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         refreshPreview()
     }
 
-    private func clearChromeTabSearch() {
-        chromeTabLoad?.cancel()
-        chromeTabLoad = nil
-        chromeTabReadForSearch = false
-        chromeTabOpenWhenReady = nil
-        chromeTabResultIDs = []
-        chromeTabResultQuery = nil
-    }
-
-    private static func isChromeTabSearch(_ query: String) -> Bool {
-        let lower = query.lowercased()
-        return lower == "bt" || lower.hasPrefix("bt ")
-    }
-
-    private func renderChromeTabs(query: String) {
-        guard let snapshot = chromeTabSnapshot else {
-            items = [Item(title: "正在读取 Chrome 标签页…", subtitle: "", action: {})]
-            reload()
-            return
-        }
-        let row = table.selectedRow
-        let oldSelection = chromeTabResultQuery == query && chromeTabResultIDs.indices.contains(row)
-            ? chromeTabResultIDs[row] : nil
-        let keyword = String(query.dropFirst(2)).trimmingCharacters(in: .whitespaces).lowercased()
-        let matches = Array(snapshot.tabs.lazy.filter {
-            keyword.isEmpty || self.fuzzyScore(query: keyword, target: ($0.title + " " + $0.url).lowercased()) != nil
-        }.prefix(30))
-        chromeTabResultQuery = query
-        chromeTabResultIDs = matches.map(\.id)
-        items = matches.map { tab in
-            Item(title: tab.title.isEmpty ? tab.url : tab.title, subtitle: tab.url, opensDestination: true) {
-                tab.focus()
-            }
-        }
-        if items.isEmpty {
-            let detail = snapshot.error.isEmpty ? "bt + 关键词（Chrome 需在运行）" : snapshot.error
-            items = [Item(title: "没找到标签页", subtitle: detail, action: {})]
-        }
-        table.reloadData()
-        let selection = oldSelection.flatMap { chromeTabResultIDs.firstIndex(of: $0) } ?? 0
-        table.selectRowIndexes(IndexSet(integer: selection), byExtendingSelection: false)
-        refreshPreview()
-    }
-
-    private func showChromeTabs(query: String) {
-        if chromeTabOpenWhenReady != query { chromeTabOpenWhenReady = nil }
-        renderChromeTabs(query: query)
-        guard !chromeTabReadForSearch, !chromeTabReadInProgress else { return }
-        chromeTabLoad?.cancel()
-        let load = DispatchWorkItem { [weak self] in
-            guard let self, self.lastQuery == query, self.panel.isVisible else { return }
-            self.chromeTabLoad = nil
-            self.chromeTabReadInProgress = true
-            self.chromeTabReadForSearch = true
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let snapshot = ChromeTab.snapshot()
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.chromeTabReadInProgress = false
-                    self.chromeTabSnapshot = snapshot
-                    guard self.panel.isVisible, Self.isChromeTabSearch(self.lastQuery) else { return }
-                    self.chromeTabReadForSearch = true
-                    self.renderChromeTabs(query: self.lastQuery)
-                    let open = self.chromeTabOpenWhenReady == self.lastQuery && !self.chromeTabResultIDs.isEmpty
-                    self.chromeTabOpenWhenReady = nil
-                    if open { self.activateSelected() }
-                }
-            }
-        }
-        chromeTabLoad = load
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(160), execute: load)
-    }
-
-    private func showAgentStatus(query: String) {
-        let request = UUID()
-        agentStatusRequest = request
-        items = [Item(title: "正在读取 Codex 线程…", subtitle: "", action: {})]
-        reload()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let active = CodexThread.active()
-            let statusURL = URL(fileURLWithPath: NSHomeDirectory() + "/Desktop/repo/launcher/agent-status.json")
-            let data = try? Data(contentsOf: statusURL)
-            var entries = data.flatMap { try? JSONDecoder().decode([AgentStatus].self, from: $0) } ?? []
-            let now = Date().timeIntervalSince1970
-            entries = entries.filter { now - $0.at < 86400 && (!$0.isCodex || $0.state != "running") }
-                .sorted { $0.at > $1.at }
-            if entries.isEmpty {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-                process.arguments = ["-x", "claude"]
-                process.standardOutput = FileHandle.nullDevice
-                process.standardError = FileHandle.nullDevice
-                if (try? process.run()) != nil {
-                    process.waitUntilExit()
-                    if process.terminationStatus == 0 {
-                        entries.append(AgentStatus(source: "claude", state: "running", cwd: "process detected", at: now, link: nil))
-                    }
-                }
-            }
-
-            DispatchQueue.main.async { [weak self, entries] in
-                guard let self, self.lastQuery == query, self.agentStatusRequest == request else { return }
-                let threads = active ?? []
-                let runningURLs = Set(threads.map(\.url))
-                self.items = threads.map { thread in
-                    let project = thread.project.isEmpty ? "" : " · \(thread.project)"
-                    return Item(title: thread.title, subtitle: "Codex · 运行中\(project) · ↵ 打开线程",
-                                opensDestination: true) {
-                        CodexThread.open(thread.url)
-                    }
-                }
-                if threads.isEmpty {
-                    let status = active == nil ? "暂时无法读取本机 Codex 线程" : "没有正在运行的本机 Codex 线程"
-                    self.items.append(Item(title: status, subtitle: "", action: {}))
-                }
-                for entry in entries {
-                    let destination = entry.destination
-                    if let destination, runningURLs.contains(destination) { continue }
-                    let mins = max(0, Int((now - entry.at) / 60))
-                    let icon = entry.state == "waiting" ? "🟡" : (entry.state == "done" ? "🟢" : "🔵")
-                    let hint = destination != nil ? "回车打开对话"
-                        : (entry.isCodex ? "回车打开 Codex" : "回车打开 Terminal")
-                    self.items.append(Item(title: "\(icon) \(entry.source) · \(entry.state)",
-                                           subtitle: "\(entry.cwd) · \(mins) 分钟前 · \(hint)",
-                                           opensDestination: true) {
-                        if entry.isCodex {
-                            CodexThread.open(destination)
-                        } else {
-                            NSWorkspace.shared.open(destination ?? URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
-                        }
-                    })
-                }
-                if threads.isEmpty && entries.isEmpty && UserDefaults.standard.string(forKey: "agentHooksConsent") == nil {
-                    self.items.append(Item(title: "Enable agent status hooks?", subtitle: "回车同意：往 Claude Code / Codex 配置加状态钩子") { [weak self] in
-                        UserDefaults.standard.set("yes", forKey: "agentHooksConsent")
-                        self?.installAgentHooks()
-                    })
-                    self.items.append(Item(title: "No, process detection only", subtitle: "回车拒绝：不改任何配置") {
-                        UserDefaults.standard.set("no", forKey: "agentHooksConsent")
-                    })
-                }
-                self.reload()
-            }
-        }
-    }
-
     func update(query raw: String) {
         var q = raw.trimmingCharacters(in: .whitespaces)
         // Command aliases: two-letter form + slash fallback (/bm, /b, /cb, /c, /lo ...).
@@ -1456,8 +889,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         lastQuery = q
         translateTask?.cancel()
-        let chromeTabQuery = Self.isChromeTabSearch(q)
-        if !chromeTabQuery { clearChromeTabSearch() }
 
         // Semicolon enters snippet search (same interface/flow as Control+Y):
         // ";" lists snippets, ";title" searches by title/content, Cmd+N new, Cmd+E edit.
@@ -1533,7 +964,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
            q.lowercased() == "todo" || q.lowercased().hasPrefix("todo ") {
             let isTodo = q.lowercased().hasPrefix("todo")
             let rest = String(q.dropFirst(isTodo ? 4 : 1)).trimmingCharacters(in: .whitespaces)
-            let matchesKind: (JNote) -> Bool = { ($0.kind == "todo") == isTodo }
             if rest.lowercased() == "clear" && !isTodo {
                 let count = loadJNotes().count
                 items = [Item(title: "Clear all notes (\(count))", subtitle: "Move to trash, kept for 7 days") { [weak self] in
@@ -1554,12 +984,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                         }
                     }
             } else if rest.isEmpty {
-                let notes = loadJNotes().filter(matchesKind)
-                let empty = isTodo
-                    ? Item(title: "Type todo <text> to start", subtitle: "e.g. todo review the draft", action: {})
-                    : Item(title: "Type j <note> to start", subtitle: "e.g. j login failure may be cookie SameSite config", action: {})
+                let notes = loadJNotes()
                 items = notes.isEmpty
-                    ? [empty]
+                    ? [Item(title: "Type j <note> to start", subtitle: "e.g. j login failure may be cookie SameSite config", action: {})]
                     : notes.prefix(30).map { note in
                         Item(title: note.text, subtitle: jNoteSubtitle(note)) { [weak self] in
                             self?.copyToClipboard(note.text)
@@ -1573,7 +1000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     self?.addJNote(text: rest, kind: kind)
                 }]
                 let kw = rest.lowercased()
-                let hits = loadJNotes().filter { matchesKind($0) && $0.text.lowercased().contains(kw) }
+                let hits = loadJNotes().filter { $0.text.lowercased().contains(kw) }
                 for note in hits.prefix(20) {
                     rows.append(Item(title: note.text, subtitle: jNoteSubtitle(note)) { [weak self] in
                         self?.copyToClipboard(note.text)
@@ -1733,8 +1160,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
 
         if q.lowercased() == "ss" {
-            showAgentStatus(query: q)
-            return
+            struct AgentStatus: Codable { var source: String; var state: String; var cwd: String; var at: Double; var link: String? }
+            let path = NSHomeDirectory() + "/Desktop/repo/launcher/agent-status.json"
+            var entries: [AgentStatus] = []
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               let list = try? JSONDecoder().decode([AgentStatus].self, from: data) {
+                entries = list.filter { Date().timeIntervalSince1970 - $0.at < 86400 }
+                    .sorted { $0.at > $1.at }
+            }
+            if entries.isEmpty {
+                for name in ["claude", "codex"] {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+                    proc.arguments = ["-fl", name]
+                    let pipe = Pipe(); proc.standardOutput = pipe
+                    try? proc.run(); proc.waitUntilExit()
+                    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    if !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        entries.append(AgentStatus(source: name, state: "running", cwd: "process detected", at: Date().timeIntervalSince1970, link: nil))
+                    }
+                }
+            }
+            items = entries.map { e in
+                let mins = max(0, Int((Date().timeIntervalSince1970 - e.at) / 60))
+                let icon = e.state == "waiting" ? "🟡" : (e.state == "done" ? "🟢" : "🔵")
+                return Item(title: "\(icon) \(e.source) · \(e.state)",
+                            subtitle: "\(e.cwd) · \(mins) 分钟前" + ((e.link?.isEmpty == false) ? " · 回车打开对话" : " · 回车打开 Terminal")) {
+                    if let link = e.link, !link.isEmpty, let url = URL(string: link) {
+                        NSWorkspace.shared.open(url)
+                    } else {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
+                    }
+                }
+            }
+            if items.isEmpty {
+                let consent = UserDefaults.standard.string(forKey: "agentHooksConsent")
+                if consent == nil {
+                    items = [
+                        Item(title: "Enable agent status hooks?", subtitle: "回车同意：往 Claude Code / Codex 配置加状态钩子") { [weak self] in
+                            UserDefaults.standard.set("yes", forKey: "agentHooksConsent")
+                            self?.installAgentHooks()
+                        },
+                        Item(title: "No, process detection only", subtitle: "回车拒绝：不改任何配置") {
+                            UserDefaults.standard.set("no", forKey: "agentHooksConsent")
+                        },
+                    ]
+                } else {
+                    items = [Item(title: "没有 agent 状态", subtitle: "Claude/Codex 完成或等输入会出现在这里", action: {})]
+                }
+            }
+            reload(); return
         }
         if q.lowercased() == "quit" || q.lowercased().hasPrefix("quit ") {
             let kw = String(q.dropFirst(4)).trimmingCharacters(in: .whitespaces).lowercased()
@@ -1803,9 +1278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 fuzzyScore(query: kw, target: ($0.title + " " + ($0.app.localizedName ?? "")).lowercased()) != nil
             }
             items = filtered.prefix(30).map { entry in
-                Item(title: "\(entry.app.localizedName ?? "") - \(entry.title)",
-                     subtitle: "回车切换到这个窗口", opensDestination: true) {
-                    AXUIElementSetAttributeValue(entry.window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                Item(title: "\(entry.app.localizedName ?? "") - \(entry.title)", subtitle: "回车切换到这个窗口") {
                     entry.app.activate()
                     AXUIElementPerformAction(entry.window, kAXRaiseAction as CFString)
                     AXUIElementSetAttributeValue(entry.window, kAXMainAttribute as CFString, kCFBooleanTrue)
@@ -1957,8 +1430,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
 
-        if chromeTabQuery {
-            showChromeTabs(query: q)
+        if q.lowercased() == "bt" || q.lowercased().hasPrefix("bt ") {
+            let kw = String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces).lowercased()
+            let script = """
+            tell application "Google Chrome"
+                set out to ""
+                set wi to 0
+                repeat with w in windows
+                    set wi to wi + 1
+                    set ti to 0
+                    repeat with t in tabs of w
+                        set ti to ti + 1
+                        set out to out & wi & "\t" & ti & "\t" & (title of t) & "\t" & (URL of t) & "\n"
+                    end repeat
+                end repeat
+                return out
+            end tell
+            """
+            var tabs: [(win: Int, tab: Int, title: String, url: String)] = []
+            var scriptError = ""
+            if let appleScript = NSAppleScript(source: script) {
+                var error: NSDictionary?
+                let result = appleScript.executeAndReturnError(&error)
+                if let error { scriptError = "\(error[NSAppleScript.errorMessage] ?? error)" }
+                if let out = result.stringValue {
+                    for line in out.split(separator: "\n") {
+                        let parts = line.split(separator: "\t", maxSplits: 3)
+                        if parts.count == 4, let wi = Int(parts[0]), let ti = Int(parts[1]) {
+                            tabs.append((wi, ti, String(parts[2]), String(parts[3])))
+                        }
+                    }
+                }
+            }
+            let filtered = kw.isEmpty ? tabs : tabs.filter {
+                fuzzyScore(query: kw, target: ($0.title + " " + $0.url).lowercased()) != nil
+            }
+            items = filtered.prefix(30).map { entry in
+                Item(title: entry.title, subtitle: entry.url) {
+                    let jump = """
+                    tell application "Google Chrome"
+                        activate
+                        set active tab index of window \(entry.win) to \(entry.tab)
+                        set index of window \(entry.win) to 1
+                    end tell
+                    """
+                    NSAppleScript(source: jump)?.executeAndReturnError(nil)
+                }
+            }
+            if items.isEmpty { items = [Item(title: "没找到标签页", subtitle: scriptError.isEmpty ? "bt + 关键词（Chrome 需在运行）" : scriptError, action: {})] }
+            table.reloadData()
+            table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             return
         }
 
@@ -2355,7 +1876,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                                y: area.maxY - (slot.y + slot.h) * area.height,
                                width: slot.w * area.width, height: slot.h * area.height)
             guard let app = NSWorkspace.shared.runningApplications.first(where: {
-                $0.localizedName?.lowercased() == slot.app.lowercased()
+                let name = ($0.localizedName ?? "").lowercased()
+                let want = slot.app.lowercased()
+                return name == want || want.contains(name) || name.contains(want)
+                    || ($0.bundleIdentifier ?? "").lowercased().contains(want.replacingOccurrences(of: " ", with: ""))
             }) else { continue }
             app.activate(options: [])
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
@@ -2499,9 +2023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
               let params = comps.queryItems else { return }
         urlEditorComponents = comps
         let rowH: CGFloat = 34
-        let formHeight = CGFloat(params.count) * rowH
-        let maxHeight = min(560, max(110 + rowH, (NSScreen.main?.visibleFrame.height ?? 608) - 48))
-        let height = min(formHeight + 110, maxHeight)
+        let height = min(CGFloat(params.count) * rowH + 110, 560)
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: height),
                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
         win.title = "Edit URL Query"
@@ -2511,31 +2033,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         base.frame = NSRect(x: 20, y: height - 38, width: 580, height: 22)
         base.textColor = NSColor(red: 0.925, green: 0.859, blue: 0.698, alpha: 1)
         base.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .medium)
-        base.lineBreakMode = .byTruncatingMiddle
         content.addSubview(base)
-
-        let formScroll = NSScrollView(frame: NSRect(x: 20, y: 58, width: 580, height: height - 110))
-        formScroll.drawsBackground = false
-        formScroll.hasVerticalScroller = formHeight > formScroll.frame.height
-        formScroll.autohidesScrollers = true
-        let form = NSView(frame: NSRect(origin: .zero, size: NSSize(width: formScroll.contentSize.width,
-                                                                  height: formHeight)))
-        formScroll.documentView = form
-        content.addSubview(formScroll)
         urlParamFields = []
         for (i, param) in params.enumerated() {
-            let y = formHeight - CGFloat(i + 1) * rowH + 5
+            let y = height - 72 - CGFloat(i) * rowH
             let label = NSTextField(labelWithString: param.name)
-            label.frame = NSRect(x: 0, y: y, width: 170, height: 24)
+            label.frame = NSRect(x: 20, y: y, width: 170, height: 24)
             label.textColor = NSColor(red: 0.659, green: 0.596, blue: 0.518, alpha: 1)
             label.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
             label.alignment = .right
-            label.lineBreakMode = .byTruncatingMiddle
-            form.addSubview(label)
+            content.addSubview(label)
             let field = NSTextField(string: param.value ?? "")
-            field.frame = NSRect(x: 180, y: y, width: form.bounds.width - 180, height: 24)
+            field.frame = NSRect(x: 200, y: y, width: 400, height: 24)
             field.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-            form.addSubview(field)
+            content.addSubview(field)
             urlParamFields.append((key: param.name, field: field))
         }
         let openBtn = NSButton(title: "Open", target: self, action: #selector(urlEditorOpen))
@@ -2550,10 +2061,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         win.center()
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
-        formScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, formHeight - formScroll.contentSize.height)))
-        formScroll.reflectScrolledClipView(formScroll.contentView)
         if let i = focusIndex, i < urlParamFields.count {
-            form.scrollToVisible(urlParamFields[i].field.frame)
             win.makeFirstResponder(urlParamFields[i].field)
             urlParamFields[i].field.selectText(nil)
         } else if let first = urlParamFields.first {
@@ -2644,50 +2152,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         previewScroll?.wantsLayer = true
         previewScroll?.layer?.borderWidth = inPreview ? 2 : 0
         previewScroll?.layer?.borderColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1).cgColor
-        searchBackground.layer?.borderWidth = inPreview ? 0 : 2
-        searchBackground.layer?.borderColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 0.6).cgColor
+        field.layer?.borderWidth = inPreview ? 0 : 2
+        field.layer?.borderColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 0.6).cgColor
     }
 
     func refreshPreview() {
         let row = table.selectedRow
         let text = (row >= 0 && row < items.count) ? items[row].preview : ""
         let show = !text.isEmpty
-        previewScroll.isHidden = !show
-        if show {
-            previewView.string = text
-            if let style = previewView.defaultParagraphStyle, let storage = previewView.textStorage {
-                storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
-            }
-        }
-        layoutPanel(showPreview: show)
-    }
-
-    private func layoutPanel(showPreview: Bool) {
+        previewScroll?.isHidden = !show
+        if show { previewView?.string = text }
         var frame = panel.frame
-        let preferredWidth = showPreview ? compactPanelWidth + panelInset + preferredPreviewWidth : compactPanelWidth
-        let minimumWidth = showPreview ? compactPanelWidth + panelInset + 240 : compactPanelWidth
-        if let visible = (panel.screen ?? NSScreen.main)?.visibleFrame {
-            frame.size.width = min(preferredWidth, visible.width, max(minimumWidth, visible.maxX - frame.minX))
-            frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
-        } else {
-            frame.size.width = preferredWidth
-        }
-        if frame != panel.frame {
+        let target: CGFloat = show ? 980 : 640
+        if frame.width != target {
+            frame.size.width = target
             panel.setFrame(frame, display: true)
         }
-
-        let contentWidth = frame.width - 2 * panelInset
-        searchBackground.frame.size.width = contentWidth
-        if showPreview {
-            let columnsWidth = contentWidth - panelInset
-            let previewWidth = max(columnsWidth - preferredListWidth, min(240, floor(columnsWidth * 0.4)))
-            listScroll.frame.size.width = columnsWidth - previewWidth
-            previewScroll.frame.origin.x = listScroll.frame.maxX + panelInset
-            previewScroll.frame.size.width = previewWidth
-        } else {
-            listScroll.frame.size.width = contentWidth
-        }
-        table.tableColumns.first?.width = listScroll.contentSize.width
+        field.frame.size.width = target - 32
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -2701,14 +2182,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("cell")
-        let cell = tableView.makeView(withIdentifier: id, owner: self) as? ResultCell ?? ResultCell(frame: .zero)
-        cell.identifier = id
-        cell.configure(with: items[row], isSelected: row == tableView.selectedRow)
+        var cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView
+        if cell == nil {
+            cell = NSTableCellView()
+            cell?.identifier = id
+            let title = NSTextField(labelWithString: "")
+            title.font = NSFont.monospacedSystemFont(ofSize: 16, weight: .regular)
+            title.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
+            title.frame = NSRect(x: 8, y: 20, width: 590, height: 22)
+            title.tag = 1
+            let sub = NSTextField(labelWithString: "")
+            sub.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            sub.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1) // #a89984
+            sub.frame = NSRect(x: 8, y: 2, width: 590, height: 16)
+            sub.tag = 2
+            cell?.addSubview(title)
+            cell?.addSubview(sub)
+        }
+        (cell?.viewWithTag(1) as? NSTextField)?.stringValue = items[row].title
+        let sub = cell?.viewWithTag(2) as? NSTextField
+        sub?.stringValue = items[row].subtitle
+        let instruction = items[row].subtitle.contains("回车") || items[row].subtitle.contains("Cmd+") || items[row].subtitle.contains("Control+")
+        sub?.isHidden = instruction && row != tableView.selectedRow
         return cell
     }
 }
 
-ChromeTab.workerIfNeeded()
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
