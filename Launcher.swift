@@ -3,7 +3,7 @@ import Carbon
 import ApplicationServices
 import CoreServices
 
-struct Item { var title: String; var subtitle: String; var preview: String = ""; var action: () -> Void }
+struct Item { var title: String; var subtitle: String; var preview: String = ""; var opensApp: Bool = false; var action: () -> Void }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSTextViewDelegate {
     func windowDidResignKey(_ notification: Notification) {
@@ -954,14 +954,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let row = table.selectedRow >= 0 ? table.selectedRow : 0
         guard row < items.count else { return }
         let keepOpen = items[row].subtitle == "回车生成"
+        let opensApp = items[row].opensApp
         items[row].action()
+        if opensApp {
+            snippetMode = false
+            snippetViaSemicolon = false
+            field.placeholderString = "Search"
+            panel.orderOut(nil)
+            previousApp = nil
+            return
+        }
         if keepOpen { return }
-        // Restore focus to the previous app unless the action itself
-        // brought another app to the front (e.g. launching an app).
-        let front = NSWorkspace.shared.frontmostApplication
-        let openedOther = front != nil && front!.bundleIdentifier != Bundle.main.bundleIdentifier
-            && front!.bundleIdentifier != previousApp?.bundleIdentifier
-        hidePanel(restoreFocus: !openedOther && !items[row].subtitle.contains("回车打开"))
+        // Judge by event, not a fixed delay: if another app activates
+        // within 2s, focus stays there; otherwise return to previous app.
+        let prev = previousApp
+        snippetMode = false
+        snippetViaSemicolon = false
+        field.placeholderString = "Search"
+        panel.orderOut(nil)
+        var settled = false
+        var observer: NSObjectProtocol?
+        let settle: (Bool) -> Void = { [weak self] openedOther in
+            guard !settled else { return }
+            settled = true
+            if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+            guard let self else { return }
+            if !openedOther, let prev, prev.bundleIdentifier != Bundle.main.bundleIdentifier {
+                prev.activate(options: [])
+            }
+            if self.previousApp?.bundleIdentifier == prev?.bundleIdentifier {
+                self.previousApp = nil
+            }
+        }
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil, queue: .main) { note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if let app,
+               app.bundleIdentifier != Bundle.main.bundleIdentifier,
+               app.bundleIdentifier != prev?.bundleIdentifier {
+                settle(true)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { settle(false) }
     }
 
     func copyToClipboard(_ s: String) {
@@ -1757,9 +1792,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             }.sorted { ($0.score + min(usageCounts[$0.app.path] ?? 0, 20)) > ($1.score + min(usageCounts[$1.app.path] ?? 0, 20)) }.prefix(30).map { $0.app }
         }
         for app in matched {
-            result.append(Item(title: app.name + (moveSide != nil ? " + 移动窗口" : ""), subtitle: app.path) { [weak self] in
+            result.append(Item(title: app.name + (moveSide != nil ? " + 移动窗口" : ""), subtitle: app.path, opensApp: true) { [weak self] in
                 self?.recordUse(app.path)
-                NSWorkspace.shared.open(URL(fileURLWithPath: app.path))
+                if let running = NSWorkspace.shared.runningApplications.first(where: {
+                    $0.bundleURL?.path == app.path
+                    || ($0.localizedName ?? "").lowercased() == app.name.lowercased()
+                }) {
+                    running.activate(options: [.activateAllWindows])
+                    let axApp = AXUIElementCreateApplication(running.processIdentifier)
+                    var value: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
+                       let windows = value as? [AXUIElement], let w = windows.first {
+                        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                        AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    }
+                } else {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: app.path))
+                }
                 if let side = moveSide { self?.tileApp(path: app.path, side: side) }
             })
         }
