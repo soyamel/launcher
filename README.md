@@ -5,7 +5,7 @@ No dependencies, no Powerpack. Gruvbox theme, keyboard-first.
 
 ## Install
 
-1. Clone this repo to `~/Desktop/repo/launcher`
+1. Clone this repo anywhere
 2. Run `./install.command` (kills the running copy, compiles, signs,
    installs to `~/Applications/Launcher.app`, relaunches)
 3. Enable **Launcher** in System Settings → Privacy & Security →
@@ -58,7 +58,9 @@ Most two-letter commands also work with a slash prefix (`/c`, `/b`, …).
 - After an action, focus returns to the previous app unless a new app
   was opened.
 - Local data (`config.json` with API key, `snippets.json`, `notes.json`,
-  `ai-history.json`) lives in the repo folder and is gitignored.
+  `ai-history.json`, `layouts.json`) lives in
+  `~/Library/Application Support/Launcher`. Older installs with data in
+  the repo folder are migrated automatically (copied, never moved).
 - Translation uses Google Translate's free endpoint, 250 ms debounce.
 
 ## License

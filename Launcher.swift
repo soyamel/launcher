@@ -42,6 +42,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         get { UserDefaults.standard.dictionary(forKey: "usageCounts") as? [String: Int] ?? [:] }
         set { UserDefaults.standard.set(newValue, forKey: "usageCounts") }
     }
+    // Data lives in Application Support; migrates (copy, never move)
+    // from the old repo folder on first run, falls back if copy fails.
+    var dataDir: String {
+        let fm = FileManager.default
+        let dir = NSHomeDirectory() + "/Library/Application Support/Launcher"
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let old = NSHomeDirectory() + "/Desktop/repo/launcher"
+        for name in ["config.json", "snippets.json", "snippets-trash.json",
+                     "notes.json", "notes-trash.json", "ai-history.json",
+                     "layouts.json", "agent-status.json"] {
+            let dst = dir + "/" + name
+            let src = old + "/" + name
+            if !fm.fileExists(atPath: dst) && fm.fileExists(atPath: src) {
+                try? fm.copyItem(atPath: src, toPath: dst)
+            }
+        }
+        return fm.isWritableFile(atPath: dir) ? dir : old
+    }
+    func dataPath(_ name: String) -> String { dataDir + "/" + name }
+
     func recordUse(_ path: String) { var c = usageCounts; c[path, default: 0] += 1; usageCounts = c }
     var pasteQueueIndex = 0
     var lastChangeCount = NSPasteboard.general.changeCount
@@ -363,13 +383,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     // MARK: - Config & AI small functions
     struct LauncherConfig: Codable { var apiKey: String = ""; var model: String = "gemini-3.5-flash-lite"; var systemPrompt: String = "You are a small helper. Output only the requested code or text, no explanation, no markdown fences." }
     func loadConfig() -> LauncherConfig {
-        let path = NSHomeDirectory() + "/Desktop/repo/launcher/config.json"
+        let path = dataPath("config.json")
         if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
            let cfg = try? JSONDecoder().decode(LauncherConfig.self, from: data) { return cfg }
         return LauncherConfig()
     }
     func saveConfig(_ cfg: LauncherConfig) {
-        let path = NSHomeDirectory() + "/Desktop/repo/launcher/config.json"
+        let path = dataPath("config.json")
         if let data = try? JSONEncoder().encode(cfg) { try? data.write(to: URL(fileURLWithPath: path)) }
     }
     var configWindow: NSWindow?
@@ -438,7 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var aiLoading = false
     var aiPrompt = ""
     struct AIEntry: Codable { var prompt: String; var result: String; var at: Double }
-    func aiHistoryPath() -> String { NSHomeDirectory() + "/Desktop/repo/launcher/ai-history.json" }
+    func aiHistoryPath() -> String { dataPath("ai-history.json") }
     func loadAIHistory() -> [AIEntry] {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: aiHistoryPath())),
               let list = try? JSONDecoder().decode([AIEntry].self, from: data) else { return [] }
@@ -545,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var editingNewSnippet = false
     func saveSnippets(_ list: [Snippet]) {
         let cleaned = list.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let path = NSHomeDirectory() + "/Desktop/repo/launcher/snippets.json"
+        let path = dataPath("snippets.json")
         if let data = try? JSONEncoder().encode(cleaned) {
             try? data.write(to: URL(fileURLWithPath: path))
         }
@@ -588,6 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             snippetContentView = tv
             title.nextKeyView = tv
             tv.nextKeyView = title
+            win.center()
             snippetEditor = win
         }
         snippetTitleField?.stringValue = snip.name
@@ -608,8 +629,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                                      range: NSRange(location: 0, length: storage.length))
             }
         }
-        snippetEditor?.center()
+        snippetEditor?.level = .floating
+        if panel.isVisible, let editor = snippetEditor {
+            var frame = editor.frame
+            frame.origin.x = panel.frame.origin.x
+            frame.origin.y = panel.frame.maxY - frame.height
+            editor.setFrame(frame, display: false)
+        }
+        NSApp.activate(ignoringOtherApps: true)
         snippetEditor?.makeKeyAndOrderFront(nil)
+        snippetEditor?.orderFrontRegardless()
         snippetEditor?.makeFirstResponder(snippetTitleField)
     }
     var explainWindow: NSWindow?
@@ -704,14 +733,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         saveSnippets(list)
     }
     func loadSnippets() -> [Snippet] {
-        let path = NSHomeDirectory() + "/Desktop/repo/launcher/snippets.json"
+        let path = dataPath("snippets.json")
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let list = try? JSONDecoder().decode([Snippet].self, from: data) else { return [] }
         return list.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     struct TrashedSnippet: Codable { var name: String; var content: String; var deletedAt: Double }
-    func trashPath() -> String { NSHomeDirectory() + "/Desktop/repo/launcher/snippets-trash.json" }
+    func trashPath() -> String { dataPath("snippets-trash.json") }
     func loadTrash() -> [TrashedSnippet] {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: trashPath())),
               let list = try? JSONDecoder().decode([TrashedSnippet].self, from: data) else { return [] }
@@ -732,7 +761,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
     }
 
-    func hidePanel(restoreFocus: Bool = true) {
+    func hidePanel(restoreFocus: Bool = true, keepPreviousApp: Bool = false) {
         snippetMode = false
         snippetViaSemicolon = false
         field.placeholderString = "Search"
@@ -743,7 +772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if restoreFocus, let prev = previousApp, prev.bundleIdentifier != Bundle.main.bundleIdentifier {
             prev.activate(options: [])
         }
-        previousApp = nil
+        if !keepPreviousApp { previousApp = nil }
         if let prevID = previousInputSourceID {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.restoreInputSource(prevID)
@@ -810,7 +839,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if (obj.object as? NSTextField) === configKeyField || (obj.object as? NSTextField) === configModelField { persistConfig(); return }
         update(query: field.stringValue)
     }
-    func textDidChange(_ notification: Notification) { persistSnippetEditor(); persistConfig() }
+    func textDidChange(_ notification: Notification) {
+        if let tv = snippetContentView, notification.object as? NSTextView === tv {
+            let fg = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
+            tv.typingAttributes = [.foregroundColor: fg,
+                                   .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)]
+            if let storage = tv.textStorage, storage.length > 0 {
+                storage.addAttribute(.foregroundColor, value: fg,
+                                     range: NSRange(location: 0, length: storage.length))
+            }
+        }
+        persistSnippetEditor(); persistConfig()
+    }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         switch sel {
@@ -898,8 +938,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             snippetViaSemicolon = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.field.stringValue = ""
-                self.hidePanel(restoreFocus: false)
+                self.field.stringValue = ";"
+                self.hidePanel(restoreFocus: false, keepPreviousApp: true)
                 self.snippetMode = true
                 self.openSnippetEditor(index: nil)
             }
@@ -1130,7 +1170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 }
             }
             if items.isEmpty {
-                items = [Item(title: "没有模板", subtitle: "编辑 ~/Desktop/repo/launcher/layouts.json", action: {})]
+                items = [Item(title: "没有模板", subtitle: "编辑 ~/Library/Application Support/Launcher/layouts.json", action: {})]
             }
             table.reloadData()
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -1161,7 +1201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
         if q.lowercased() == "ss" {
             struct AgentStatus: Codable { var source: String; var state: String; var cwd: String; var at: Double; var link: String? }
-            let path = NSHomeDirectory() + "/Desktop/repo/launcher/agent-status.json"
+            let path = dataPath("agent-status.json")
             var entries: [AgentStatus] = []
             if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
                let list = try? JSONDecoder().decode([AgentStatus].self, from: data) {
@@ -1857,7 +1897,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     struct LayoutSlot: Decodable { let app: String; let x: Double; let y: Double; let w: Double; let h: Double; let screen: Int? }
     struct LayoutTemplate: Decodable { let name: String; let layout: [LayoutSlot] }
     func loadLayouts() -> [LayoutTemplate] {
-        let path = NSString(string: "~/Desktop/repo/launcher/layouts.json").expandingTildeInPath
+        let path = dataPath("layouts.json")
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let templates = try? JSONDecoder().decode([LayoutTemplate].self, from: data) else { return [] }
         return templates
@@ -1976,7 +2016,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     // TLD is 2+ letters). Returns URL with https:// added when missing.
     struct JNote: Codable { var text: String; var time: String; var kind: String; var app: String; var deletedAt: String? }
     func jNotesPath(trash: Bool) -> String {
-        NSHomeDirectory() + "/Desktop/repo/launcher/" + (trash ? "notes-trash.json" : "notes.json")
+        dataPath(trash ? "notes-trash.json" : "notes.json")
     }
     func loadJNotes(trash: Bool = false) -> [JNote] {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: jNotesPath(trash: trash))),
