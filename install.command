@@ -7,7 +7,7 @@ sleep 0.5
 APP="$HOME/Applications/Launcher.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 echo "Compiling..."
-swiftc -O Launcher.swift -o "$APP/Contents/MacOS/Launcher"
+swiftc -O -whole-module-optimization Launcher.swift Sessions/*.swift -o "$APP/Contents/MacOS/Launcher"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

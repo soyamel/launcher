@@ -1,6 +1,6 @@
 # Launcher
 
-A tiny Alfred-like launcher for macOS, written in a single Swift file.
+A keyboard-first launcher for macOS written in Swift.
 No dependencies, no Powerpack. Gruvbox theme, keyboard-first.
 
 ## Install
@@ -47,9 +47,18 @@ Show / hide: double-tap **⌘ Command** (any key in between cancels), or
 | `coffee [min\|off]` | Keep awake via `caffeinate`, command shown |
 | `quit [app]` | Quit a running app |
 | `ss [keyword]` | Open recent sessions from enabled plugins by title or project. Bare `ss` also shows Claude Code status. |
+| `ss pre` / `ss p` | Open up to four pinned conversations. Requires a session plugin with preview support. |
 | `/help [kw]` | List all commands |
 
 Most two-letter commands also work with a slash prefix (`/c`, `/b`, …).
+
+## Session shortcuts
+
+Select a session with the arrow keys. Return opens it, Tab starts a reply in a free slot, and Option+1–4 pins it to a specific slot. Command+P opens the board. In the board, press 1–4 to reply or fill an empty slot. P replaces the selected slot, Delete unpins it, and Esc closes the board.
+
+While replying, Option+1–4 switches conversations, Return submits the draft, Command+Return opens the original chat, and Esc returns to the board. Drafts live in memory. Pins and last-viewed reply revisions are local. Unread reflects new replies observed by Launcher.
+
+To remap session actions, edit `~/Library/Application Support/Launcher/SessionKeys.json` and reopen Launcher’s panel. For example, `{"reply":"ctrl+r","preview":"cmd+p"}` overrides two actions. See `Sessions/SessionCommands.swift` for defaults. Use modifiers in cmd, ctrl, opt, shift order. Duplicate bindings in one context revert to defaults.
 
 ## Notes
 

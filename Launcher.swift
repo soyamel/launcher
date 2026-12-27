@@ -3,7 +3,7 @@ import Carbon
 import ApplicationServices
 import CoreServices
 
-struct Item { var title: String; var subtitle: String; var preview: String = ""; var opensApp: Bool = false; var action: () -> Void }
+struct Item { var title: String; var subtitle: String; var preview: String = ""; var opensApp: Bool = false; var session: SessionID? = nil; var action: () -> Void }
 
 struct SearchApp: Equatable {
     let name: String
@@ -105,78 +105,6 @@ struct SearchName: Equatable {
             }
         }
         return nil
-    }
-}
-
-// Optional session providers live outside the app. Only enabled plugins run, on demand.
-struct SessionPlugin {
-    struct Manifest: Decodable {
-        let name: String
-        let version: String
-        let command: String
-    }
-    struct Session: Decodable {
-        let title: String
-        let project: String
-        let url: URL
-        let updatedAt: Double
-    }
-
-    static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Launcher/Plugins", isDirectory: true)
-    let folder: URL
-    let manifest: Manifest
-    var preference: String { "plugin.enabled." + folder.lastPathComponent }
-    var enabled: Bool { UserDefaults.standard.bool(forKey: preference) }
-
-    init(folder: URL) throws {
-        let info = folder.appendingPathComponent("manifest.json")
-        let program = folder.appendingPathComponent("run")
-        guard folder.pathExtension == "launcherplugin",
-              try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
-              try program.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
-              FileManager.default.isExecutableFile(atPath: program.path) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: info))
-        guard manifest.command == "ss", !manifest.name.isEmpty else { throw CocoaError(.fileReadUnsupportedScheme) }
-        self.folder = folder
-    }
-
-    static func installed() -> [SessionPlugin] {
-        let folders = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
-                                                                  options: .skipsHiddenFiles)
-        return (folders ?? []).compactMap { try? SessionPlugin(folder: $0) }
-            .sorted { $0.manifest.name < $1.manifest.name }
-    }
-
-    func install() throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-        let destination = Self.directory.appendingPathComponent(folder.lastPathComponent)
-        let staging = Self.directory.appendingPathComponent("." + UUID().uuidString)
-        defer { try? fm.removeItem(at: staging) }
-        try fm.copyItem(at: folder, to: staging)
-        try fm.moveItem(at: staging, to: destination)
-        UserDefaults.standard.removeObject(forKey: preference)
-    }
-
-    func load() throws -> [Session] {
-        let task = Process()
-        let output = Pipe()
-        task.executableURL = folder.appendingPathComponent("run")
-        task.currentDirectoryURL = folder
-        task.standardInput = FileHandle.nullDevice
-        task.standardOutput = output
-        task.standardError = FileHandle.nullDevice
-        try task.run()
-        let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
-        defer { timeout.cancel() }
-        let data = try output.fileHandleForReading.readToEnd() ?? Data()
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }
-        return try JSONDecoder().decode([Session].self, from: data)
     }
 }
 
@@ -536,6 +464,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         panel.contentView?.addSubview(previewScroll)
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.panel.isVisible else { return event }
+            if self.handleSessionKey(event) { return nil }
+            if self.board.visible { return event }
             if event.keyCode == 48, self.previewScroll?.isHidden == false {
                 if self.panel.firstResponder === self.previewView {
                     self.panel.makeFirstResponder(self.field)
@@ -692,7 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var configLayoutsView: NSTextView?
     var configTabs: NSTabView?
     private var pluginList: NSScrollView?
-    private lazy var plugins = SessionPlugin.installed()
+    lazy var plugins = SessionPlugin.installed()
 
     private func addPluginsTab(to tabs: NSTabView) {
         let tab = NSTabViewItem(identifier: "plugins")
@@ -751,6 +681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     @objc private func togglePlugin(_ sender: NSButton) {
+        if sender.state == .off { board.forget(plugins[sender.tag]) }
         UserDefaults.standard.set(sender.state == .on, forKey: plugins[sender.tag].preference)
         sessionResults = nil
     }
@@ -759,6 +690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let plugin = plugins[sender.tag]
         do {
             try FileManager.default.trashItem(at: plugin.folder, resultingItemURL: nil)
+            board.forget(plugin)
             UserDefaults.standard.removeObject(forKey: plugin.preference)
             refreshPlugins()
         } catch { NSAlert(error: error).runModal() }
@@ -1203,6 +1135,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func hidePanel(restoreFocus: Bool = true, keepPreviousApp: Bool = false) {
+        board.hide()
+        sessionFilter = nil
         snippetMode = false
         snippetViaSemicolon = false
         field.placeholderString = "Search"
@@ -1242,6 +1176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
 
     func showPanel() {
+        if board.visible { board.hide() }
         sessionResults = nil
         refreshApps()
         if let screen = NSScreen.main {
@@ -1297,8 +1232,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         switch sel {
-        case #selector(NSResponder.insertNewline(_:)): activateSelected(); return true
-        case #selector(NSResponder.cancelOperation(_:)): hidePanel(); return true
+        case #selector(NSResponder.insertNewline(_:)):
+            if sessionFilter == nil { activateSelected() }
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            if sessionFilter == nil { hidePanel() }
+            return true
         case #selector(NSResponder.moveDown(_:)): moveSelection(1); return true
         case #selector(NSResponder.insertTab(_:)):
             if previewScroll?.isHidden == false {
@@ -1326,12 +1265,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     @objc func activateSelected() {
-        if sessionFilter != nil && loadingSessions {
+        if sessionFilter != nil && loadingSessions && !previewCommand {
+            pendingSessionCommand = nil
             openWhenLoaded = true
             return
         }
         let row = table.selectedRow >= 0 ? table.selectedRow : 0
         guard row < items.count else { return }
+        if sessionFilter != nil {
+            if previewCommand { performSession(.overview); return }
+            if let slot = board.picking {
+                performSession(.slot(slot))
+                return
+            }
+            if let key = items[row].session { board.markRead(key) }
+        }
         let keepOpen = items[row].subtitle == "回车生成"
         let opensApp = items[row].opensApp
         items[row].action()
@@ -1407,77 +1355,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         try? proc.run()
     }
 
-    private struct SessionList {
+    lazy var board: SessionBoard = {
+        let board = SessionBoard()
+        board.dispatch = { [weak self] action in self?.performSession(action) }
+        return board
+    }()
+
+    struct SessionList {
         let plugin: SessionPlugin
         let rows: [SessionPlugin.Session]?
     }
-    private var sessionResults: [SessionList]?
-    private var sessionFilter: String?
-    private var loadingSessions = false
-    private var openWhenLoaded = false
+    var sessionResults: [SessionList]?
+    var sessionFilter: String?
+    var previewCommand = false
+    var loadingSessions = false
+    var openWhenLoaded = false
+    var pendingSessionCommand: SessionCommand?
 
-    private func showSessions(_ keyword: String) {
-        let providers = plugins.filter { $0.enabled }
-        if providers.isEmpty {
-            items = agentStatusItems()
-            reload()
-            return
-        }
-        sessionFilter = keyword
-        guard let results = sessionResults else {
-            items = [Item(title: "Loading sessions…", subtitle: "", action: {})]
-            reload()
-            guard !loadingSessions else { return }
-            loadingSessions = true
-            Task { @MainActor [weak self] in
-                let lists = await withTaskGroup(of: SessionList.self) { group in
-                    for plugin in providers {
-                        group.addTask { SessionList(plugin: plugin, rows: try? plugin.load()) }
-                    }
-                    var lists: [SessionList] = []
-                    for await list in group { lists.append(list) }
-                    return lists
-                }
-                guard let self else { return }
-                self.loadingSessions = false
-                guard self.panel.isVisible, let filter = self.sessionFilter else { return }
-                self.sessionResults = lists.filter { $0.plugin.enabled }
-                self.showSessions(filter)
-                if self.openWhenLoaded, self.items.first?.opensApp == true { self.activateSelected() }
-            }
-            return
-        }
-
-        let terms = keyword.split(whereSeparator: { $0.isWhitespace })
-        let formatter = RelativeDateTimeFormatter()
-        let now = Date()
-        var matches: [(date: Double, item: Item)] = []
-        var errors: [Item] = []
-        for list in results {
-            let name = list.plugin.manifest.name
-            guard let rows = list.rows else {
-                errors.append(Item(title: "\(name) unavailable", subtitle: "Check the app and sign in, then retry ss", action: {}))
-                continue
-            }
-            for row in rows {
-                let text = "\(name) \(row.project) \(row.title)"
-                guard terms.allSatisfy({ text.localizedCaseInsensitiveContains(String($0)) }) else { continue }
-                let when = formatter.localizedString(for: Date(timeIntervalSince1970: row.updatedAt), relativeTo: now)
-                let item = Item(title: row.title, subtitle: "\(name) · \(row.project) · \(when)", opensApp: true) {
-                    NSWorkspace.shared.open(row.url)
-                }
-                matches.append((row.updatedAt, item))
-            }
-        }
-        items = matches.sorted { $0.date > $1.date }.map { $0.item } + errors
-        if keyword.isEmpty { items += agentStatusItems(includeSetup: false) }
-        if items.isEmpty {
-            items = [Item(title: "No matching sessions", subtitle: "Search by title, project or plugin", action: {})]
-        }
-        reload()
-    }
-
-    private func agentStatusItems(includeSetup: Bool = true) -> [Item] {
+    func agentStatusItems(includeSetup: Bool = true) -> [Item] {
         struct AgentStatus: Codable { var source: String; var state: String; var cwd: String; var at: Double; var link: String? }
         let path = dataPath("agent-status.json")
         var entries: [AgentStatus] = []
@@ -1548,8 +1443,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if q.lowercased() == "cb" || q.lowercased().hasPrefix("cb ") {
             q = "/c" + String(q.dropFirst(2))
         }
+        if board.picking != nil && !(q.lowercased() == "ss" || q.lowercased().hasPrefix("ss ")) {
+            board.hide()
+        }
         sessionFilter = nil
         openWhenLoaded = false
+        pendingSessionCommand = nil
         lastQuery = q
         translateTask?.cancel()
 
@@ -1584,6 +1483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 ("bm <keyword>", "Chrome bookmarks", "bm "),
                 ("bt <keyword>", "Chrome tabs", "bt "),
                 ("ss [keyword]", "Sessions and agent status", "ss "),
+                ("ss pre", "Pinned conversations", "ss pre"),
                 ("cb", "Clipboard history", "cb"),
                 ("pq [n]", "Paste queue: paste last n items in order", "pq"),
                 ("quit [app]", "Quit a running app", "quit "),
@@ -2866,6 +2766,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func refreshPreview() {
+        guard !board.visible else { return }
         let row = table.selectedRow
         let text = (row >= 0 && row < items.count) ? items[row].preview : ""
         let show = !text.isEmpty
@@ -2917,8 +2818,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
-
+@main
+enum LauncherMain {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
