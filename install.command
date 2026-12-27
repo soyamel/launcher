@@ -49,3 +49,4 @@ pkill Launcher 2>/dev/null || true
 sleep 1
 open "$APP" || { sleep 2; open "$APP"; }
 echo "Launcher installed and opened."
+
