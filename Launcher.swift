@@ -1081,6 +1081,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         refreshPreview()
     }
 
+    func sendToMuse(_ message: String) {
+        let candidates = ["/opt/homebrew/bin/musegadget", "/usr/local/bin/musegadget",
+                          NSHomeDirectory() + "/.local/bin/musegadget",
+                          "/opt/musegadget/venv/bin/musegadget"]
+        guard let exe = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            copyToClipboard("musegadget not found: install Muse Gadget SDK and pair this Mac")
+            return
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: exe)
+        proc.arguments = ["send-user-msg", message]
+        try? proc.run()
+    }
+
     func update(query raw: String) {
         var q = raw.trimmingCharacters(in: .whitespaces)
         // Command aliases: two-letter form + slash fallback (/bm, /b, /cb, /c, /lo ...).
@@ -1333,6 +1347,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             return
         }
+        if q.lowercased() == "news" || q.lowercased().hasPrefix("news ") {
+            let msg = String(q.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            if msg.isEmpty {
+                items = [Item(title: "news <message>", subtitle: "Send to Muse main chat", action: {})]
+            } else {
+                items = [Item(title: "Send to Muse: \(msg)", subtitle: "Enter to send") { [weak self] in
+                    self?.sendToMuse(msg)
+                }]
+            }
+            table.reloadData()
+            table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            return
+        }
+
         if q.lowercased() == "lo" || q.lowercased().hasPrefix("lo ") {
             let kw = String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces).lowercased()
             let templates = loadLayouts().filter { kw.isEmpty || $0.name.lowercased().contains(kw) }
