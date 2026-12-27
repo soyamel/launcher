@@ -5,6 +5,109 @@ import CoreServices
 
 struct Item { var title: String; var subtitle: String; var preview: String = ""; var opensApp: Bool = false; var action: () -> Void }
 
+struct SearchApp: Equatable {
+    let name: String
+    let path: String
+    let names: [SearchName]
+    let bundleID: String
+
+    init(name: String, path: String, aliases: [String], bundleID: String) {
+        self.name = name
+        self.path = path
+        self.bundleID = bundleID.lowercased()
+        var seen = Set<String>()
+        names = ([name] + aliases).compactMap { value in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return nil }
+            return SearchName(trimmed)
+        }
+    }
+
+    // Compare tiers first so usage can only break ties within a tier.
+    enum Tier: Comparable {
+        case identifier, subsequence, initials, wordPrefix, prefix, exact, remembered
+    }
+    typealias Score = (tier: Tier, quality: Int)
+
+    func score(_ query: String, letters: [Character]) -> Score? {
+        var best: Score?
+        for name in names {
+            guard let match = name.score(letters) else { continue }
+            if let current = best, current >= match { continue }
+            best = match
+        }
+        if let best { return best }
+        // Never match across unrelated components of a bundle identifier.
+        guard !bundleID.isEmpty else { return nil }
+        if bundleID == query { return (.identifier, 50) }
+        let parts = bundleID.split(separator: ".")
+        guard let last = parts.last else { return nil }
+        if last == query { return (.identifier, 40) }
+        if parts.contains(Substring(query)) { return (.identifier, 30) }
+        if letters.count >= 3, letters.first == last.first, letters.last == last.last {
+            var remaining = last[...]
+            for letter in letters {
+                guard let index = remaining.firstIndex(of: letter) else { return nil }
+                remaining = remaining[remaining.index(after: index)...]
+            }
+            return (.identifier, -last.count)
+        }
+        return nil
+    }
+}
+
+struct SearchName: Equatable {
+    let letters: [Character]
+    let wordStarts: [Int]
+    let initials: [Character]
+
+    init(_ name: String) {
+        var starts = [Int]()
+        var text = [Character]()
+        var previous: Character?
+        for ch in name {
+            if ch.isLetter || ch.isNumber {
+                if previous == nil || (previous?.isLowercase == true && ch.isUppercase) {
+                    starts.append(text.count)
+                }
+                previous = ch
+            } else {
+                previous = nil
+            }
+            text.append(contentsOf: ch.lowercased())
+        }
+        letters = text
+        wordStarts = starts
+        initials = starts.map { text[$0] }
+    }
+
+    func score(_ query: [Character]) -> SearchApp.Score? {
+        guard query.count <= letters.count else { return nil }
+        if letters.starts(with: query) {
+            return (letters.count == query.count ? .exact : .prefix, -letters.count)
+        }
+        for start in wordStarts where start > 0 && letters[start...].starts(with: query) {
+            return (.wordPrefix, -letters.count)
+        }
+        if initials.starts(with: query) { return (.initials, -letters.count) }
+
+        var next = 0
+        var quality = -letters.count
+        var previous = -2
+        for (index, ch) in letters.enumerated() where ch == query[next] {
+            if index == previous + 1 { quality += 15 }
+            if wordStarts.contains(index) { quality += 20 }
+            previous = index
+            next += 1
+            if next == query.count {
+                if letters.first == query.first && letters.last == query.last { quality += 25 }
+                return (.subsequence, quality)
+            }
+        }
+        return nil
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSTextViewDelegate {
     func windowDidResignKey(_ notification: Notification) {
         if panel.isVisible { hidePanel() }
@@ -15,8 +118,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var listScroll: NSScrollView!
     var previewScroll: NSScrollView!
     var previewView: NSTextView!
-    var items: [Item] = []
-    var apps: [(name: String, path: String, keywords: String)] = []
+    var items: [Item] = [] {
+        didSet { displayedAppQuery = nil }
+    }
+    private var displayedAppQuery: String?
+    private var scanningApps = false
+    private var refreshPending = false
+    var apps: [SearchApp] = []
+    private lazy var appChoices = UserDefaults.standard.dictionary(forKey: "appChoices") as? [String: String] ?? [:]
     var hotKeyRef: EventHotKeyRef?
     var translateTask: URLSessionDataTask?
     var lastQuery = ""
@@ -66,7 +175,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     func dataPath(_ name: String) -> String { dataDir + "/" + name }
 
-    func recordUse(_ path: String) { var c = usageCounts; c[path, default: 0] += 1; usageCounts = c }
+    func recordUse(_ path: String, query: String) {
+        var counts = usageCounts
+        counts[path, default: 0] += 1
+        usageCounts = counts
+        if !query.isEmpty, appChoices[query] != path {
+            appChoices[query] = path
+            UserDefaults.standard.set(appChoices, forKey: "appChoices")
+        }
+    }
     var pasteQueueIndex = 0
     var lastChangeCount = NSPasteboard.general.changeCount
     var bookmarks: [(title: String, url: String)] = []
@@ -104,7 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 tabs.selectTabViewItem(at: next)
             }
         }
-        scanApps()
+        apps = Self.scanApps(folders: loadConfig().appFolders)
         startClipboardWatcher()
         startAutoUpdateWatcher()
         buildPanel()
@@ -218,39 +335,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
     }
 
-    func scanApps() {
-        apps = []
-        let fm = FileManager.default
-        let dirs = loadConfig().appFolders.map { NSString(string: $0).expandingTildeInPath }
-        var seen = Set<String>()
-        for d in dirs {
-            guard let list = try? fm.contentsOfDirectory(atPath: d) else { continue }
-            for f in list where f.hasSuffix(".app") {
-                if d.hasSuffix("CoreServices") && f != "Finder.app" { continue }
-                let name = String(f.dropLast(4))
-                if seen.insert(name.lowercased()).inserted {
-                    let path = d + "/" + f
-                    var keywords = ""
-                    if let bundle = Bundle(path: path) {
-                        for key in ["CFBundleDisplayName", "CFBundleName"] {
-                            if let v = bundle.object(forInfoDictionaryKey: key) as? String {
-                                keywords += " " + v.lowercased()
-                            }
-                        }
-                        if let bid = bundle.bundleIdentifier { keywords += " " + bid.lowercased() }
-                    }
-                    if let item = MDItemCreate(nil, path as CFString) {
-                        for attr in [kMDItemKeywords, "kMDItemAlternateNames" as CFString] {
-                            if let vals = MDItemCopyAttribute(item, attr) as? [String] {
-                                keywords += " " + vals.joined(separator: " ").lowercased()
-                            }
-                        }
-                    }
-                    apps.append((name, path, keywords))
+    private func refreshApps() {
+        if scanningApps {
+            refreshPending = true
+            return
+        }
+        scanningApps = true
+        let folders = loadConfig().appFolders
+        DispatchQueue.global(qos: .userInitiated).async {
+            let updated = AppDelegate.scanApps(folders: folders)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scanningApps = false
+                if self.refreshPending {
+                    self.refreshPending = false
+                    self.refreshApps()
+                    return
                 }
+                guard updated != self.apps else { return }
+                self.apps = updated
+                guard self.panel.isVisible, let query = self.displayedAppQuery else { return }
+                let row = self.table.selectedRow
+                let selected = self.items.indices.contains(row) ? self.items[row] : nil
+                self.showAppResults(query, preserving: selected)
             }
         }
-        apps.sort { $0.name.lowercased() < $1.name.lowercased() }
+    }
+
+    nonisolated static func scanApps(folders: [String]) -> [SearchApp] {
+        let fm = FileManager.default
+        let metadataKeys = [kMDItemKeywords as String, "kMDItemAlternateNames"]
+        var apps = [SearchApp]()
+        var seen = Set<String>()
+        for folder in folders {
+            let dir = NSString(string: folder).expandingTildeInPath
+            guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for file in files where file.hasSuffix(".app") {
+                if dir.hasSuffix("CoreServices") && file != "Finder.app" { continue }
+                let name = String(file.dropLast(4))
+                guard seen.insert(name.lowercased()).inserted else { continue }
+                let path = dir + "/" + file
+                var aliases = [String]()
+                var bundleID = ""
+                if let bundle = Bundle(path: path) {
+                    let keys = ["CFBundleDisplayName", "CFBundleName"]
+                    bundleID = bundle.bundleIdentifier ?? ""
+                    for key in keys {
+                        if let value = bundle.infoDictionary?[key] as? String { aliases.append(value) }
+                        if let value = bundle.object(forInfoDictionaryKey: key) as? String { aliases.append(value) }
+                    }
+                    // Index English and Chinese names even when macOS uses another language.
+                    for language in bundle.localizations {
+                        let code = language.prefix { $0 != "-" && $0 != "_" }
+                        guard code == "zh" || code == "en",
+                              let url = bundle.url(forResource: "InfoPlist", withExtension: "strings",
+                                                   subdirectory: nil, localization: language),
+                              let data = try? Data(contentsOf: url),
+                              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+                        else { continue }
+                        aliases += keys.compactMap { info[$0] as? String }
+                    }
+                }
+                if let item = MDItemCreate(nil, path as CFString),
+                   let metadata = MDItemCopyAttributes(item, metadataKeys as CFArray) as? [String: Any] {
+                    for key in metadataKeys {
+                        if let values = metadata[key] as? [String] { aliases += values }
+                    }
+                }
+                apps.append(SearchApp(name: name, path: path, aliases: aliases, bundleID: bundleID))
+            }
+        }
+        return apps.sorted { $0.name.lowercased() < $1.name.lowercased() }
     }
 
     func buildPanel() {
@@ -947,7 +1102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
 
     func showPanel() {
-        scanApps()
+        refreshApps()
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: f.midX - 320, y: f.midY - 80))
@@ -1869,6 +2024,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
 
+        showAppResults(q)
+    }
+
+    private func showAppResults(_ q: String, preserving selected: Item? = nil) {
         var result: [Item] = []
         if let url = detectURL(q) {
             result.append(Item(title: "打开 \(url.absoluteString)", subtitle: "回车用默认浏览器打开") {
@@ -1908,28 +2067,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             }
         }
         let lower = appQuery.lowercased()
-        let matched: [(name: String, path: String, keywords: String)]
+        let counts = usageCounts
+        let ranked: [SearchApp]
         if lower.isEmpty {
             let runningPaths = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
-            matched = Array(apps.sorted {
-                let a = (usageCounts[$0.path] ?? 0) + (runningPaths.contains($0.path) ? 1000 : 0)
-                let b = (usageCounts[$1.path] ?? 0) + (runningPaths.contains($1.path) ? 1000 : 0)
-                return a != b ? a > b : $0.name.lowercased() < $1.name.lowercased()
-            }.prefix(30))
+            // apps is already alphabetical. Stable sorting preserves that order for ties.
+            ranked = apps.map { app in
+                (app, (counts[app.path] ?? 0) + (runningPaths.contains(app.path) ? 1000 : 0))
+            }.sorted { $0.1 > $1.1 }.map { $0.0 }
         } else {
-            matched = apps.compactMap { app -> (app: (name: String, path: String, keywords: String), score: Int)? in
-                let nameScore = fuzzyScore(query: lower, target: app.name.lowercased())
-                let kwScore = app.keywords.isEmpty ? nil :
-                    fuzzyScore(query: lower, target: app.keywords).map {
-                        $0 - 40 + (app.keywords.split(separator: " ").contains(Substring(lower)) ? 200 : 0)
-                    }
-                guard let score = [nameScore, kwScore].compactMap({ $0 }).max() else { return nil }
+            let letters = Array(lower)
+            let preferred = appChoices[lower]
+            ranked = apps.compactMap { app -> (app: SearchApp, score: SearchApp.Score)? in
+                guard var score = app.score(lower, letters: letters) else { return nil }
+                if app.path == preferred { score.tier = .remembered }
+                score.quality += min(counts[app.path] ?? 0, 20)
                 return (app, score)
-            }.sorted { ($0.score + min(usageCounts[$0.app.path] ?? 0, 20)) > ($1.score + min(usageCounts[$1.app.path] ?? 0, 20)) }.prefix(30).map { $0.app }
+            }.sorted { $0.score > $1.score }.map { $0.app }
+        }
+        let limit = 30
+        var matched = Array(ranked.prefix(limit))
+        // A new match can push the selected app just below the display limit.
+        if let selected, selected.opensApp, ranked.count > limit,
+           let displaced = ranked.dropFirst(limit).first(where: { $0.path == selected.subtitle }) {
+            matched[limit - 1] = displaced
         }
         for app in matched {
             result.append(Item(title: app.name + (moveSide != nil ? " + 移动窗口" : ""), subtitle: app.path, opensApp: true) { [weak self] in
-                self?.recordUse(app.path)
+                self?.recordUse(app.path, query: lower)
                 if let running = NSWorkspace.shared.runningApplications.first(where: {
                     $0.bundleURL?.path == app.path
                     || ($0.localizedName ?? "").lowercased() == app.name.lowercased()
@@ -1961,8 +2126,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             result = [Item(title: "没找到", subtitle: "试试 tr + 文字翻译，或输入算式", action: {})]
         }
         items = result
+        displayedAppQuery = q
         table.reloadData()
-        if !items.isEmpty { table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
+        let row = selected.flatMap { previous in
+            items.firstIndex { $0.title == previous.title && $0.subtitle == previous.subtitle }
+        } ?? 0
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        if selected != nil { table.scrollRowToVisible(row) }
     }
 
     // Subsequence fuzzy match: chars must appear in order.
