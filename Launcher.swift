@@ -108,6 +108,78 @@ struct SearchName: Equatable {
     }
 }
 
+// Optional session providers live outside the app. Only enabled plugins run, on demand.
+struct SessionPlugin {
+    struct Manifest: Decodable {
+        let name: String
+        let version: String
+        let command: String
+    }
+    struct Session: Decodable {
+        let title: String
+        let project: String
+        let url: URL
+        let updatedAt: Double
+    }
+
+    static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Launcher/Plugins", isDirectory: true)
+    let folder: URL
+    let manifest: Manifest
+    var preference: String { "plugin.enabled." + folder.lastPathComponent }
+    var enabled: Bool { UserDefaults.standard.bool(forKey: preference) }
+
+    init(folder: URL) throws {
+        let info = folder.appendingPathComponent("manifest.json")
+        let program = folder.appendingPathComponent("run")
+        guard folder.pathExtension == "launcherplugin",
+              try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
+              try program.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+              FileManager.default.isExecutableFile(atPath: program.path) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: info))
+        guard manifest.command == "ss", !manifest.name.isEmpty else { throw CocoaError(.fileReadUnsupportedScheme) }
+        self.folder = folder
+    }
+
+    static func installed() -> [SessionPlugin] {
+        let folders = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
+                                                                  options: .skipsHiddenFiles)
+        return (folders ?? []).compactMap { try? SessionPlugin(folder: $0) }
+            .sorted { $0.manifest.name < $1.manifest.name }
+    }
+
+    func install() throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+        let destination = Self.directory.appendingPathComponent(folder.lastPathComponent)
+        let staging = Self.directory.appendingPathComponent("." + UUID().uuidString)
+        defer { try? fm.removeItem(at: staging) }
+        try fm.copyItem(at: folder, to: staging)
+        try fm.moveItem(at: staging, to: destination)
+        UserDefaults.standard.removeObject(forKey: preference)
+    }
+
+    func load() throws -> [Session] {
+        let task = Process()
+        let output = Pipe()
+        task.executableURL = folder.appendingPathComponent("run")
+        task.currentDirectoryURL = folder
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        try task.run()
+        let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
+        defer { timeout.cancel() }
+        let data = try output.fileHandleForReading.readToEnd() ?? Data()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }
+        return try JSONDecoder().decode([Session].self, from: data)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSTextViewDelegate {
     func windowDidResignKey(_ notification: Notification) {
         if panel.isVisible { hidePanel() }
@@ -619,6 +691,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var configFoldersView: NSTextView?
     var configLayoutsView: NSTextView?
     var configTabs: NSTabView?
+    private var pluginList: NSScrollView?
+    private lazy var plugins = SessionPlugin.installed()
+
+    private func addPluginsTab(to tabs: NSTabView) {
+        let tab = NSTabViewItem(identifier: "plugins")
+        tab.label = "Plugins"
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 380))
+        let install = NSButton(title: "Install…", target: self, action: #selector(installPlugin))
+        install.frame = NSRect(x: 8, y: 330, width: 96, height: 32)
+        view.addSubview(install)
+        let hint = NSTextField(wrappingLabelWithString: "Choose an extracted .launcherplugin folder. Enabled plugins run local programs when you use ss.")
+        hint.frame = NSRect(x: 12, y: 278, width: 400, height: 46)
+        hint.font = .systemFont(ofSize: 12)
+        view.addSubview(hint)
+        let scroll = NSScrollView(frame: NSRect(x: 8, y: 12, width: 416, height: 260))
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        view.addSubview(scroll)
+        pluginList = scroll
+        tab.view = view
+        tabs.addTabViewItem(tab)
+    }
+
+    private func refreshPlugins() {
+        plugins = SessionPlugin.installed()
+        sessionResults = nil
+        let list = NSView(frame: NSRect(x: 0, y: 0, width: 392, height: max(260, plugins.count * 40)))
+        for (index, plugin) in plugins.enumerated() {
+            let y = list.frame.height - CGFloat(index + 1) * 40
+            let toggle = NSButton(checkboxWithTitle: "\(plugin.manifest.name)   v\(plugin.manifest.version)",
+                                  target: self, action: #selector(togglePlugin(_:)))
+            toggle.tag = index
+            toggle.state = plugin.enabled ? .on : .off
+            toggle.frame = NSRect(x: 4, y: y, width: 280, height: 32)
+            list.addSubview(toggle)
+            let remove = NSButton(title: "Uninstall", target: self, action: #selector(uninstallPlugin(_:)))
+            remove.tag = index
+            remove.frame = NSRect(x: 290, y: y, width: 100, height: 32)
+            list.addSubview(remove)
+        }
+        pluginList?.documentView = list
+        list.scroll(NSPoint(x: 0, y: list.bounds.height))
+    }
+
+    @objc private func installPlugin() {
+        guard let window = configWindow else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.prompt = "Install"
+        picker.beginSheetModal(for: window) { [weak self] result in
+            guard result == .OK, let folder = picker.url else { return }
+            do {
+                try SessionPlugin(folder: folder).install()
+                self?.refreshPlugins()
+            } catch { NSAlert(error: error).runModal() }
+        }
+    }
+
+    @objc private func togglePlugin(_ sender: NSButton) {
+        UserDefaults.standard.set(sender.state == .on, forKey: plugins[sender.tag].preference)
+        sessionResults = nil
+    }
+
+    @objc private func uninstallPlugin(_ sender: NSButton) {
+        let plugin = plugins[sender.tag]
+        do {
+            try FileManager.default.trashItem(at: plugin.folder, resultingItemURL: nil)
+            UserDefaults.standard.removeObject(forKey: plugin.preference)
+            refreshPlugins()
+        } catch { NSAlert(error: error).runModal() }
+    }
+
     func openConfig() {
         let cfg = loadConfig()
         if configWindow == nil {
@@ -639,6 +784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             appsTab.view = appsView; tabs.addTabViewItem(appsTab); tabs.addTabViewItem(layoutsTab)
             win.contentView?.addSubview(tabs)
             configTabs = tabs
+            addPluginsTab(to: tabs)
             func label(_ text: String, _ y: CGFloat) {
                 let l = NSTextField(labelWithString: text)
                 l.frame = NSRect(x: 12, y: y, width: 416, height: 18)
@@ -719,6 +865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if configTabs == nil {
             configTabs = configWindow?.contentView?.subviews.first { $0 is NSTabView } as? NSTabView
         }
+        refreshPlugins()
         configKeyField?.stringValue = cfg.apiKey
         configModelField?.stringValue = cfg.model
         configPromptView?.string = cfg.systemPrompt
@@ -790,13 +937,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     lst.append({"hooks": [{"type": "command", "command": cmd}]})
             ensure("Stop", "done"); ensure("Notification", "waiting"); ensure("UserPromptSubmit", "running")
             with open(p, "w") as f: json.dump(cfg, f, indent=2)
-        except Exception: pass
-        try:
-            p = os.path.expanduser("~/.codex/config.toml")
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            text = open(p).read() if os.path.exists(p) else ""
-            if "agent-status.py" not in text:
-                with open(p, "a") as f: f.write(f'\nnotify = ["python3", "{script}", "codex", "done"]\n')
         except Exception: pass
         """
         let proc = Process()
@@ -1102,6 +1242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
 
     func showPanel() {
+        sessionResults = nil
         refreshApps()
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
@@ -1185,6 +1326,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     @objc func activateSelected() {
+        if sessionFilter != nil && loadingSessions {
+            openWhenLoaded = true
+            return
+        }
         let row = table.selectedRow >= 0 ? table.selectedRow : 0
         guard row < items.count else { return }
         let keepOpen = items[row].subtitle == "回车生成"
@@ -1262,6 +1407,129 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         try? proc.run()
     }
 
+    private struct SessionList {
+        let plugin: SessionPlugin
+        let rows: [SessionPlugin.Session]?
+    }
+    private var sessionResults: [SessionList]?
+    private var sessionFilter: String?
+    private var loadingSessions = false
+    private var openWhenLoaded = false
+
+    private func showSessions(_ keyword: String) {
+        let providers = plugins.filter { $0.enabled }
+        if providers.isEmpty {
+            items = agentStatusItems()
+            reload()
+            return
+        }
+        sessionFilter = keyword
+        guard let results = sessionResults else {
+            items = [Item(title: "Loading sessions…", subtitle: "", action: {})]
+            reload()
+            guard !loadingSessions else { return }
+            loadingSessions = true
+            Task { @MainActor [weak self] in
+                let lists = await withTaskGroup(of: SessionList.self) { group in
+                    for plugin in providers {
+                        group.addTask { SessionList(plugin: plugin, rows: try? plugin.load()) }
+                    }
+                    var lists: [SessionList] = []
+                    for await list in group { lists.append(list) }
+                    return lists
+                }
+                guard let self else { return }
+                self.loadingSessions = false
+                guard self.panel.isVisible, let filter = self.sessionFilter else { return }
+                self.sessionResults = lists.filter { $0.plugin.enabled }
+                self.showSessions(filter)
+                if self.openWhenLoaded, self.items.first?.opensApp == true { self.activateSelected() }
+            }
+            return
+        }
+
+        let terms = keyword.split(whereSeparator: { $0.isWhitespace })
+        let formatter = RelativeDateTimeFormatter()
+        let now = Date()
+        var matches: [(date: Double, item: Item)] = []
+        var errors: [Item] = []
+        for list in results {
+            let name = list.plugin.manifest.name
+            guard let rows = list.rows else {
+                errors.append(Item(title: "\(name) unavailable", subtitle: "Check the app and sign in, then retry ss", action: {}))
+                continue
+            }
+            for row in rows {
+                let text = "\(name) \(row.project) \(row.title)"
+                guard terms.allSatisfy({ text.localizedCaseInsensitiveContains(String($0)) }) else { continue }
+                let when = formatter.localizedString(for: Date(timeIntervalSince1970: row.updatedAt), relativeTo: now)
+                let item = Item(title: row.title, subtitle: "\(name) · \(row.project) · \(when)", opensApp: true) {
+                    NSWorkspace.shared.open(row.url)
+                }
+                matches.append((row.updatedAt, item))
+            }
+        }
+        items = matches.sorted { $0.date > $1.date }.map { $0.item } + errors
+        if keyword.isEmpty { items += agentStatusItems(includeSetup: false) }
+        if items.isEmpty {
+            items = [Item(title: "No matching sessions", subtitle: "Search by title, project or plugin", action: {})]
+        }
+        reload()
+    }
+
+    private func agentStatusItems(includeSetup: Bool = true) -> [Item] {
+        struct AgentStatus: Codable { var source: String; var state: String; var cwd: String; var at: Double; var link: String? }
+        let path = dataPath("agent-status.json")
+        var entries: [AgentStatus] = []
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let list = try? JSONDecoder().decode([AgentStatus].self, from: data) {
+            entries = list.filter { $0.source == "claude" && Date().timeIntervalSince1970 - $0.at < 86400 }
+                .sorted { $0.at > $1.at }
+        }
+        if entries.isEmpty {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+            proc.arguments = ["-fl", "claude"]
+            proc.standardOutput = FileHandle.nullDevice
+            if (try? proc.run()) != nil {
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    entries.append(AgentStatus(source: "claude", state: "running", cwd: "process detected",
+                                               at: Date().timeIntervalSince1970, link: nil))
+                }
+            }
+        }
+        var items = entries.map { e in
+            let mins = max(0, Int((Date().timeIntervalSince1970 - e.at) / 60))
+            let icon = e.state == "waiting" ? "🟡" : (e.state == "done" ? "🟢" : "🔵")
+            return Item(title: "\(icon) \(e.source) · \(e.state)",
+                        subtitle: "\(e.cwd) · \(mins) 分钟前" + ((e.link?.isEmpty == false) ? " · 回车打开对话" : " · 回车打开 Terminal")) {
+                if let link = e.link, !link.isEmpty, let url = URL(string: link) {
+                    NSWorkspace.shared.open(url)
+                } else {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
+                }
+            }
+        }
+        if items.isEmpty && includeSetup {
+            let consent = UserDefaults.standard.string(forKey: "agentHooksConsent")
+            if consent == nil {
+                items = [
+                    Item(title: "Enable Claude Code status hooks?", subtitle: "回车同意：往 Claude Code 配置加状态钩子") { [weak self] in
+                        UserDefaults.standard.set("yes", forKey: "agentHooksConsent")
+                        self?.installAgentHooks()
+                    },
+                    Item(title: "No, process detection only", subtitle: "回车拒绝：不改任何配置") {
+                        UserDefaults.standard.set("no", forKey: "agentHooksConsent")
+                    },
+                ]
+            } else {
+                items = [Item(title: "没有 agent 状态", subtitle: "Claude 完成或等输入会出现在这里", action: {})]
+            }
+        }
+        return items
+    }
+
     func update(query raw: String) {
         var q = raw.trimmingCharacters(in: .whitespaces)
         // Command aliases: two-letter form + slash fallback (/bm, /b, /cb, /c, /lo ...).
@@ -1280,6 +1548,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if q.lowercased() == "cb" || q.lowercased().hasPrefix("cb ") {
             q = "/c" + String(q.dropFirst(2))
         }
+        sessionFilter = nil
+        openWhenLoaded = false
         lastQuery = q
         translateTask?.cancel()
 
@@ -1313,6 +1583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 ("tr <text>", "Translate Chinese / English", "tr "),
                 ("bm <keyword>", "Chrome bookmarks", "bm "),
                 ("bt <keyword>", "Chrome tabs", "bt "),
+                ("ss [keyword]", "Sessions and agent status", "ss "),
                 ("cb", "Clipboard history", "cb"),
                 ("pq [n]", "Paste queue: paste last n items in order", "pq"),
                 ("quit [app]", "Quit a running app", "quit "),
@@ -1334,7 +1605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 ("vc <keyword>", "VS Code projects", "vc "),
                 ("yt / gh / gg <keyword>", "YouTube / GitHub / Google search", "gg "),
                 ("ai <prompt>", "AI generate small text/code", "ai "),
-                ("cfg", "Settings: API key / model", "cfg"),
+                ("cfg", "Settings: AI, apps, layouts and plugins", "cfg"),
                 ("<url>?a=1&b=2", "Open URL, edit query params below", ""),
                 ("lock / sleep / restart", "System commands", ""),
             ]
@@ -1566,57 +1837,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
 
-        if q.lowercased() == "ss" {
-            struct AgentStatus: Codable { var source: String; var state: String; var cwd: String; var at: Double; var link: String? }
-            let path = dataPath("agent-status.json")
-            var entries: [AgentStatus] = []
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-               let list = try? JSONDecoder().decode([AgentStatus].self, from: data) {
-                entries = list.filter { Date().timeIntervalSince1970 - $0.at < 86400 }
-                    .sorted { $0.at > $1.at }
-            }
-            if entries.isEmpty {
-                for name in ["claude", "codex"] {
-                    let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-                    proc.arguments = ["-fl", name]
-                    let pipe = Pipe(); proc.standardOutput = pipe
-                    try? proc.run(); proc.waitUntilExit()
-                    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                    if !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        entries.append(AgentStatus(source: name, state: "running", cwd: "process detected", at: Date().timeIntervalSince1970, link: nil))
-                    }
-                }
-            }
-            items = entries.map { e in
-                let mins = max(0, Int((Date().timeIntervalSince1970 - e.at) / 60))
-                let icon = e.state == "waiting" ? "🟡" : (e.state == "done" ? "🟢" : "🔵")
-                return Item(title: "\(icon) \(e.source) · \(e.state)",
-                            subtitle: "\(e.cwd) · \(mins) 分钟前" + ((e.link?.isEmpty == false) ? " · 回车打开对话" : " · 回车打开 Terminal")) {
-                    if let link = e.link, !link.isEmpty, let url = URL(string: link) {
-                        NSWorkspace.shared.open(url)
-                    } else {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
-                    }
-                }
-            }
-            if items.isEmpty {
-                let consent = UserDefaults.standard.string(forKey: "agentHooksConsent")
-                if consent == nil {
-                    items = [
-                        Item(title: "Enable agent status hooks?", subtitle: "回车同意：往 Claude Code / Codex 配置加状态钩子") { [weak self] in
-                            UserDefaults.standard.set("yes", forKey: "agentHooksConsent")
-                            self?.installAgentHooks()
-                        },
-                        Item(title: "No, process detection only", subtitle: "回车拒绝：不改任何配置") {
-                            UserDefaults.standard.set("no", forKey: "agentHooksConsent")
-                        },
-                    ]
-                } else {
-                    items = [Item(title: "没有 agent 状态", subtitle: "Claude/Codex 完成或等输入会出现在这里", action: {})]
-                }
-            }
-            reload(); return
+        if q.lowercased() == "ss" || (q.lowercased().hasPrefix("ss ") && plugins.contains(where: { $0.enabled })) {
+            showSessions(String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+            return
         }
         if q.lowercased() == "quit" || q.lowercased().hasPrefix("quit ") {
             let kw = String(q.dropFirst(4)).trimmingCharacters(in: .whitespaces).lowercased()
@@ -2052,7 +2275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 self?.copyToClipboard(calc)
             })
         }
-        // "codex /m h" -> open app + tile its window. Known prefixes excluded.
+        // "safari /m h" -> open app + tile its window. Known prefixes excluded.
         var moveSide: String? = nil
         var appQuery = q
         let knownPrefixes = ["tr ", "yt ", "gh ", "gg ", "lo ", "pq", "po", "/b", "/c", "/m"]

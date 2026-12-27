@@ -46,7 +46,7 @@ Show / hide: double-tap **⌘ Command** (any key in between cancels), or
 | `port <n>` / `port <n> kill` | Show process on a port / kill it (typed `kill` required) |
 | `coffee [min\|off]` | Keep awake via `caffeinate`, command shown |
 | `quit [app]` | Quit a running app |
-| `ss` | Agent status board (Claude Code / Codex running/done/waiting). Hooks into their configs only after you consent on first use |
+| `ss [keyword]` | Open recent sessions from enabled plugins by title or project. Bare `ss` also shows Claude Code status. |
 | `/help [kw]` | List all commands |
 
 Most two-letter commands also work with a slash prefix (`/c`, `/b`, …).
