@@ -219,6 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func scanApps() {
+        apps = []
         let fm = FileManager.default
         let dirs = loadConfig().appFolders.map { NSString(string: $0).expandingTildeInPath }
         var seen = Set<String>()
@@ -230,6 +231,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 if seen.insert(name.lowercased()).inserted {
                     let path = d + "/" + f
                     var keywords = ""
+                    if let bundle = Bundle(path: path) {
+                        for key in ["CFBundleDisplayName", "CFBundleName"] {
+                            if let v = bundle.object(forInfoDictionaryKey: key) as? String {
+                                keywords += " " + v.lowercased()
+                            }
+                        }
+                        if let bid = bundle.bundleIdentifier { keywords += " " + bid.lowercased() }
+                    }
                     if let item = MDItemCreate(nil, path as CFString) {
                         for attr in [kMDItemKeywords, "kMDItemAlternateNames" as CFString] {
                             if let vals = MDItemCopyAttribute(item, attr) as? [String] {
@@ -938,6 +947,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
 
     func showPanel() {
+        scanApps()
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: f.midX - 320, y: f.midY - 80))
@@ -1082,16 +1092,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func sendToMuse(_ message: String) {
-        let candidates = ["/opt/homebrew/bin/musegadget", "/usr/local/bin/musegadget",
-                          NSHomeDirectory() + "/.local/bin/musegadget",
-                          "/opt/musegadget/venv/bin/musegadget"]
-        guard let exe = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            copyToClipboard("musegadget not found: install Muse Gadget SDK and pair this Mac")
+        let repo = NSHomeDirectory() + "/Desktop/repo/muse-client"
+        let bunCandidates = ["/opt/homebrew/bin/bun", "/usr/local/bin/bun",
+                             NSHomeDirectory() + "/.bun/bin/bun"]
+        guard FileManager.default.fileExists(atPath: repo + "/package.json"),
+              let bun = bunCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            copyToClipboard("muse-client not ready: clone, bun install, bun run cli pair")
             return
         }
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: exe)
-        proc.arguments = ["send-user-msg", message]
+        proc.executableURL = URL(fileURLWithPath: bun)
+        proc.arguments = ["run", "cli", "send", message]
+        proc.currentDirectoryURL = URL(fileURLWithPath: repo)
         try? proc.run()
     }
 
@@ -1347,10 +1359,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             return
         }
-        if q.lowercased() == "news" || q.lowercased().hasPrefix("news ") {
+        if q.lowercased().hasPrefix("muse ") {
             let msg = String(q.dropFirst(4)).trimmingCharacters(in: .whitespaces)
             if msg.isEmpty {
-                items = [Item(title: "news <message>", subtitle: "Send to Muse main chat", action: {})]
+                items = [Item(title: "muse <message>", subtitle: "Send to Muse main chat", action: {})]
             } else {
                 items = [Item(title: "Send to Muse: \(msg)", subtitle: "Enter to send") { [weak self] in
                     self?.sendToMuse(msg)
@@ -1510,7 +1522,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     var t: CFTypeRef?
                     AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t)
                     let title = (t as? String) ?? ""
-                    if title.isEmpty { continue }
                     wins.append((app, w, title))
                 }
             }
@@ -1522,6 +1533,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     entry.app.activate()
                     AXUIElementPerformAction(entry.window, kAXRaiseAction as CFString)
                     AXUIElementSetAttributeValue(entry.window, kAXMainAttribute as CFString, kCFBooleanTrue)
+                }
+            }
+            if items.isEmpty {
+                let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+                let matched = running.filter { app in
+                    var hay = (app.localizedName ?? "").lowercased()
+                    if let url = app.bundleURL, let bundle = Bundle(url: url) {
+                        for key in ["CFBundleDisplayName", "CFBundleName"] {
+                            if let v = bundle.object(forInfoDictionaryKey: key) as? String { hay += " " + v.lowercased() }
+                        }
+                        if let bid = bundle.bundleIdentifier { hay += " " + bid.lowercased() }
+                    }
+                    return kw.isEmpty || fuzzyScore(query: kw, target: hay) != nil
+                }
+                items = matched.map { app in
+                    Item(title: app.localizedName ?? "", subtitle: "回车切换到这个 app", opensApp: true) {
+                        app.activate(options: [.activateAllWindows])
+                        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+                        var value: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
+                           let windows = value as? [AXUIElement], let w = windows.first {
+                            AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                            AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                        }
+                        if let url = app.bundleURL { NSWorkspace.shared.open(url) }
+                    }
                 }
             }
             if items.isEmpty { items = [Item(title: "没找到窗口", subtitle: "wi + 标题关键词", action: {})] }
@@ -1723,7 +1760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 fuzzyScore(query: kw, target: ($0.title + " " + $0.url).lowercased()) != nil
             }
             items = filtered.prefix(30).map { entry in
-                Item(title: entry.title, subtitle: entry.url) {
+                Item(title: entry.title, subtitle: entry.url, opensApp: true) {
                     let jump = """
                     tell application "Google Chrome"
                         activate
@@ -1883,7 +1920,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             matched = apps.compactMap { app -> (app: (name: String, path: String, keywords: String), score: Int)? in
                 let nameScore = fuzzyScore(query: lower, target: app.name.lowercased())
                 let kwScore = app.keywords.isEmpty ? nil :
-                    fuzzyScore(query: lower, target: app.keywords).map { $0 - 5 }
+                    fuzzyScore(query: lower, target: app.keywords).map {
+                        $0 - 40 + (app.keywords.split(separator: " ").contains(Substring(lower)) ? 200 : 0)
+                    }
                 guard let score = [nameScore, kwScore].compactMap({ $0 }).max() else { return nil }
                 return (app, score)
             }.sorted { ($0.score + min(usageCounts[$0.app.path] ?? 0, 20)) > ($1.score + min(usageCounts[$1.app.path] ?? 0, 20)) }.prefix(30).map { $0.app }
@@ -1895,6 +1934,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     $0.bundleURL?.path == app.path
                     || ($0.localizedName ?? "").lowercased() == app.name.lowercased()
                 }) {
+                    running.unhide()
                     running.activate(options: [.activateAllWindows])
                     let axApp = AXUIElementCreateApplication(running.processIdentifier)
                     var value: CFTypeRef?
@@ -1903,6 +1943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                         AXUIElementPerformAction(w, kAXRaiseAction as CFString)
                         AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
                     }
+                    NSWorkspace.shared.open(URL(fileURLWithPath: app.path))
                 } else {
                     NSWorkspace.shared.open(URL(fileURLWithPath: app.path))
                 }
