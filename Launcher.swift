@@ -134,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var cmdWasDown = false
     var translateCache: [String: (translated: String, source: String)] = [:]
     var debounceTimer: Timer?
+    var chromeTabsApp: NSRunningApplication?
     var chromeTabsCache: [(win: Int, tab: Int, title: String, url: String)] = []
     var chromeTabsCacheAt: Date?
     var chromeTabsError = ""
@@ -1425,8 +1426,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         return items
     }
 
+    // Temporary aliases. Flag conflicts before reassigning a name and keep the /m commands.
+    private static let commandShortcuts: [(alias: String, command: String, description: String)] = [
+        ("/h", "/m h", "Tile window left"),
+        ("/l", "/m l", "Tile window right"),
+        ("/f", "/m f", "Fill available screen"),
+        ("/h3", "/m h3", "Tile window in left third"),
+        ("/c3", "/m c3", "Tile window in middle third"),
+        ("/l3", "/m l3", "Tile window in right third"),
+    ]
+
     func update(query raw: String) {
         var q = raw.trimmingCharacters(in: .whitespaces)
+        if !snippetMode, let shortcut = Self.commandShortcuts.first(where: { $0.alias == q.lowercased() }) {
+            q = shortcut.command
+        }
         // Command aliases: two-letter form + slash fallback (/bm, /b, /cb, /c, /lo ...).
         let aliasMap = ["/bm": "bm", "/b": "bm", "/cb": "cb", "/c": "cb",
                         "/tr": "tr", "/yt": "yt", "/gh": "gh", "/gg": "gg",
@@ -1497,7 +1511,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 ("port <n>", "Who is using port n", "port "),
                 ("port <n> kill", "Kill the process on port n", "port "),
                 ("lo <name>", "Window layout template", "lo "),
-                ("/m h/l/k/j", "Tile window left/right/top/bottom", "/m "),
+                ("/m h/l/k/j/f", "Tile window left/right/top/bottom or fill screen", "/m "),
+            ] + Self.commandShortcuts.map {
+                ("\($0.command) · alias \($0.alias)", $0.description, $0.alias)
+            } + [
                 ("wi <keyword>", "Switch window", "wi "),
                 ("po [n]", "Move window to screen n", "po"),
                 ("mp [n]", "Move mouse to screen n", "mp"),
@@ -1986,12 +2003,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
 
         if q.lowercased() == "bt" || q.lowercased().hasPrefix("bt ") {
+            let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+                .first { !$0.isTerminated }
+            if chromeTabsApp != chrome {
+                chromeTabsApp = chrome
+                chromeTabsCache = []
+                chromeTabsCacheAt = nil
+                chromeTabsError = ""
+                chromeTabsLoading = false
+            }
+            guard let chrome else {
+                items = [Item(title: "Chrome 未打开", subtitle: "请先打开 Google Chrome，再搜索标签页", action: {})]
+                table.reloadData()
+                table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                return
+            }
             let kw = String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces).lowercased()
             let stale = chromeTabsCacheAt.map { Date().timeIntervalSince($0) > 2 } ?? true
             if stale && !chromeTabsLoading {
                 chromeTabsLoading = true
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     let script = """
+                    if application "Google Chrome" is not running then return ""
                     tell application "Google Chrome"
                         set out to ""
                         set wi to 0
@@ -2022,12 +2055,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                         }
                     }
                     DispatchQueue.main.async {
-                        guard let self else { return }
+                        guard let self, self.chromeTabsApp == chrome else { return }
                         self.chromeTabsCache = tabs
                         self.chromeTabsError = scriptError
                         self.chromeTabsCacheAt = Date()
                         self.chromeTabsLoading = false
-                        if self.field.stringValue.lowercased().hasPrefix("bt") {
+                        let command = self.field.stringValue.lowercased().split(separator: " ").first
+                        if command == "bt" || command == "/bt" {
                             self.update(query: self.field.stringValue)
                         }
                     }

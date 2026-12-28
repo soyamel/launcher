@@ -42,6 +42,8 @@ Show / hide: double-tap **⌘ Command** (any key in between cancels), or
 | `cfg` | Settings: API key, model, system prompt (auto-saves) |
 | `lo <name>` | Window layout from `layouts.json` (fuzzy app match) |
 | `/m h/l/k/j…` | Vim-style window tiling |
+| `/h` / `/l` / `/f` | Aliases for `/m h` (left half), `/m l` (right half) and `/m f` (fill available screen) |
+| `/h3` / `/c3` / `/l3` | Aliases for `/m h3` (left third), `/m c3` (middle third) and `/m l3` (right third) |
 | `po` | Portal window |
 | `port <n>` / `port <n> kill` | Show process on a port / kill it (typed `kill` required) |
 | `coffee [min\|off]` | Keep awake via `caffeinate`, command shown |
@@ -49,6 +51,10 @@ Show / hide: double-tap **⌘ Command** (any key in between cancels), or
 | `ss [keyword]` | Open recent sessions from enabled plugins by title or project. Bare `ss` also shows Claude Code status. |
 | `ss pre` / `ss p` | Open up to four pinned conversations. Requires a session plugin with preview support. |
 | `/help [kw]` | List all commands |
+
+**Slash shortcuts.** Use `/` plus a letter and retain numeric suffixes such as the `3` in `/h3`. Match the entire input so longer commands like `/help` still work. Add the mapping to `commandShortcuts` in `Launcher.swift` so routing and `/help` share the same definition.
+
+**Temporary window aliases.** Keep `/h`, `/l`, `/f`, `/h3`, `/c3` and `/l3` for now. If a future command needs one of these names, remind the user that the alias can be removed or reassigned before changing it. Keep the original `/m` commands available.
 
 Most two-letter commands also work with a slash prefix (`/c`, `/b`, …).
 
