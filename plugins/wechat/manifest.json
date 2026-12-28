@@ -1,0 +1,1 @@
+{"name":"WeChat","version":"0.4.0","command":"messages","aliases":["wx","微信"],"capabilities":["messages","textReply","openChat","hiddenPreview"]}

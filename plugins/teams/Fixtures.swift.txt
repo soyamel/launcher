@@ -1,0 +1,14 @@
+let people: [Object] = [["displayName":"林"],["displayName":"Mari"]]
+let c = chat(["members":people, "id":"19:a", "webUrl":"https://teams.microsoft.com/l/chat/19:a/conversations"])
+let other = chat(["members":people, "id":"19:b", "webUrl":"file:///tmp/no"])
+precondition(c?.title == "林, Mari" && c?.title == other?.title && c?.id != other?.id)
+precondition(other?.url?.host=="teams.microsoft.com")
+let group = chat(["members":people,"topic":"Project", "id":"19:c"])
+precondition(group?.title.contains("林")==true && group?.title.contains("Project")==true)
+let mixed: Object = ["body":["contentType":"html","content":"<p>hello<br/>there &amp; &lt;go&gt;<img src='https://example.org/x'></p>"],"from":["user":["displayName":"Lin"]]]
+precondition(text(mixed)=="Lin · hello\nthere & <go>")
+let rows:[Object] = (1...12).map { ["body":["contentType":"text","content":"row \($0)"]] }
+let recent=messages(rows)
+precondition(recent.count==10 && recent.first=="row 10" && recent.last=="row 1")
+precondition(messages([[:],mixed]).count==1)
+print("Teams offline fixtures passed")

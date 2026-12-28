@@ -2,10 +2,24 @@ import AppKit
 
 // Actions are shared by panel controls, command routing and the keyboard.
 enum SessionCommand: Equatable {
-    case select, overview, choose, reply, open, send, back, remove
-    case slot(Int)
+    case select, overview, latest, toggleDropdown, expand, choose, chooseGroup, reply, open, send, back, remove, newChat
+    case switchProject, insertChat, slot(Int), focusPreview
+    case move(Direction)
 
-    enum Context { case list, board, editor }
+    enum Direction: String, CaseIterable {
+        case left = "h", down = "j", up = "k", right = "l"
+
+        func destination(from index: Int) -> Int? {
+            switch self {
+            case .left: return index.isMultiple(of: 2) ? nil : index - 1
+            case .right: return index.isMultiple(of: 2) ? index + 1 : nil
+            case .up: return index >= 2 ? index - 2 : nil
+            case .down: return index < 2 ? index + 2 : nil
+            }
+        }
+    }
+
+    enum Context { case list, board, editor, reader }
 
     struct Binding {
         let id: String
@@ -16,17 +30,32 @@ enum SessionCommand: Equatable {
 
     static let defaults: [Binding] = [
         Binding(id: "select", command: .select, contexts: [.list], chord: "return"),
+        Binding(id: "newChat", command: .newChat, contexts: [.list, .board, .editor, .reader], chord: "cmd+n"),
+        Binding(id: "dropdown", command: .toggleDropdown, contexts: [.list], chord: "cmd+d"),
         Binding(id: "preview", command: .overview, contexts: [.list], chord: "cmd+p"),
-        Binding(id: "reply", command: .reply, contexts: [.list], chord: "tab"),
+        Binding(id: "expand", command: .expand, contexts: [.list, .board, .editor, .reader], chord: "cmd+y"),
+        Binding(id: "focusPreview", command: .focusPreview, contexts: [.list, .board], chord: "gd"),
+        Binding(id: "reply", command: .reply, contexts: [.list, .board, .reader], chord: "tab"),
+        Binding(id: "group", command: .chooseGroup, contexts: [.board], chord: "cmd+p"),
+        Binding(id: "latest", command: .latest, contexts: [.board], chord: "r"),
+        Binding(id: "insertChat", command: .insertChat, contexts: [.board], chord: "i"),
+        Binding(id: "switchProject", command: .switchProject, contexts: [.board], chord: "s"),
         Binding(id: "choose", command: .choose, contexts: [.board], chord: "p"),
         Binding(id: "remove", command: .remove, contexts: [.board], chord: "backspace"),
-        Binding(id: "open", command: .open, contexts: [.board, .editor], chord: "cmd+return"),
+        Binding(id: "open", command: .open, contexts: [.board, .editor, .reader], chord: "cmd+return"),
         Binding(id: "openSelected", command: .open, contexts: [.board], chord: "return"),
         Binding(id: "send", command: .send, contexts: [.editor], chord: "return"),
-        Binding(id: "back", command: .back, contexts: [.editor, .board, .list], chord: "esc")
-    ] + (0..<4).flatMap { index in
-        [Binding(id: "slot\(index + 1)", command: .slot(index), contexts: [.list, .board, .editor], chord: "opt+\(index + 1)"),
-         Binding(id: "focus\(index + 1)", command: .slot(index), contexts: [.board], chord: "\(index + 1)")]
+        Binding(id: "back", command: .back, contexts: [.editor, .board, .list, .reader], chord: "esc")
+    ] + directions + (0..<4).flatMap { index in
+        [Binding(id: "slot\(index + 1)", command: .slot(index), contexts: [.list, .board, .editor, .reader], chord: "opt+\(index + 1)"),
+         Binding(id: "focus\(index + 1)", command: .slot(index), contexts: [.board, .reader], chord: "\(index + 1)")]
+    }
+
+    private static let directions = Direction.allCases.flatMap { direction in
+        [Binding(id: "move.\(direction)", command: .move(direction), contexts: [.board, .editor, .reader],
+                 chord: "cmd+shift+" + direction.rawValue),
+         Binding(id: "vim.\(direction)", command: .move(direction), contexts: [.board],
+                 chord: direction.rawValue)]
     }
 }
 
@@ -44,7 +73,7 @@ struct SessionBindings {
             SessionCommand.Binding(id: binding.id, command: binding.command, contexts: binding.contexts,
                                    chord: custom[binding.id]?.lowercased() ?? binding.chord)
         }
-        for context in [SessionCommand.Context.list, .board, .editor] {
+        for context in [SessionCommand.Context.list, .board, .editor, .reader] {
             let keys = mapped.filter { $0.contexts.contains(context) }.map { $0.chord }
             guard !keys.contains(""), Set(keys).count == keys.count else {
                 bindings = defaults
@@ -54,11 +83,30 @@ struct SessionBindings {
         bindings = mapped
     }
 
+    // An explicit single-key mapping wins over the two-key grid shortcut.
+    var usesPreviewSequence: Bool {
+        bindings.contains { $0.command == .focusPreview && $0.chord == "gd" }
+            && !bindings.contains { $0.contexts.contains(.board) && ($0.chord == "g" || $0.chord == "d") }
+    }
+
     func label(_ id: String) -> String {
         let chord = bindings.first { $0.id == id }?.chord ?? ""
+        if chord == "gd" { return usesPreviewSequence ? "gd" : "←" }
         return chord.replacingOccurrences(of: "cmd+", with: "⌘").replacingOccurrences(of: "opt+", with: "⌥")
             .replacingOccurrences(of: "shift+", with: "⇧").replacingOccurrences(of: "ctrl+", with: "⌃")
             .replacingOccurrences(of: "return", with: "↵").replacingOccurrences(of: "backspace", with: "⌫").uppercased()
+    }
+
+    func movement(for chord: String) -> SessionCommand.Direction? {
+        guard let binding = bindings.first(where: { $0.chord == chord && $0.contexts.contains(.editor) }),
+              case .move(let direction) = binding.command else { return nil }
+        return direction
+    }
+
+    func movementHint(editing: Bool) -> String {
+        let prefix = editing ? "move." : "vim."
+        return [("left", "←"), ("down", "↓"), ("up", "↑"), ("right", "→")]
+            .map { label(prefix + $0.0) + $0.1 }.joined(separator: "  ")
     }
 
     func command(for event: NSEvent, in context: SessionCommand.Context) -> SessionCommand? {

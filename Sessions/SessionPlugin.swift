@@ -9,15 +9,25 @@ struct SessionPlugin {
         let capabilities: [String]?
         let aliases: [String]?
     }
+    struct Message: Decodable, Equatable {
+        let role: String
+        let text: String
+    }
     struct Session: Decodable {
+        var isCloudChat: Bool { state == "ChatGPT" && url.host == "chatgpt.com" }
         let title: String
         let project: String
+        let projectPath: String?
+        let projectId: String?
         let url: URL
         let updatedAt: Double
         let id: String?
         let reply: String?
         let revision: String?
         let state: String?
+        let endsInQuestion: Bool?
+        let watchPath: String?
+        let messages: [Message]?
     }
 
     static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -37,7 +47,7 @@ struct SessionPlugin {
             throw CocoaError(.fileReadCorruptFile)
         }
         manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: info))
-        guard manifest.command == "ss", !manifest.name.isEmpty else { throw CocoaError(.fileReadUnsupportedScheme) }
+        guard ["ss", "messages"].contains(manifest.command), !manifest.name.isEmpty else { throw CocoaError(.fileReadUnsupportedScheme) }
         self.folder = folder
     }
 
@@ -62,8 +72,17 @@ struct SessionPlugin {
     var key: String { folder.lastPathComponent }
     func supports(_ feature: String) -> Bool { manifest.capabilities?.contains(feature) == true }
 
-    func load() throws -> [Session] {
-        try JSONDecoder().decode([Session].self, from: invoke(nil))
+    func load(projectIndex: Bool = false) throws -> [Session] {
+        try JSONDecoder().decode([Session].self, from: invoke(projectIndex ? "projectIndex" : nil))
+    }
+
+    // A missing row could simply be outside the provider's recent list.
+    func archived(_ requested: Set<SessionID>) -> Set<SessionID> {
+        guard supports("archivedIDs") else { return [] }
+        let keys = requested.filter { $0.provider == key }
+        guard !keys.isEmpty, let data = try? invoke("archivedIDs", ids: keys.map(\.id)),
+              let ids = try? JSONDecoder().decode(Set<String>.self, from: data) else { return [] }
+        return keys.filter { ids.contains($0.id) }
     }
 
     func preview(ids: [String]) throws -> [Session] {
@@ -71,12 +90,27 @@ struct SessionPlugin {
         return try JSONDecoder().decode([Session].self, from: invoke("preview", ids: ids))
     }
 
+    func history(id: String) throws -> [Message] {
+        guard supports("history") else { return [] }
+        let rows = try JSONDecoder().decode([Session].self, from: invoke("history", ids: [id]))
+        return rows.first { $0.id == id }?.messages ?? []
+    }
+
     func send(id: String, message: String) throws {
         guard supports("send"), enabled else { throw CocoaError(.featureUnsupported) }
         _ = try invoke("send", ids: [id], message: message)
     }
 
-    private func invoke(_ operation: String?, ids: [String] = [], message: String? = nil) throws -> Data {
+    func create(from source: Session, message: String) throws -> Session {
+        guard supports("create"), let id = source.id, source.projectPath != nil else { throw CocoaError(.featureUnsupported) }
+        let data = try invoke("create", ids: [id], message: message, source: source)
+        let rows = try JSONDecoder().decode([Session].self, from: data)
+        guard rows.count == 1, let row = rows.first, let created = row.id, !created.isEmpty, created != id,
+              row.projectPath == source.projectPath, row.projectId == source.projectId else { throw CocoaError(.fileReadCorruptFile) }
+        return row
+    }
+
+    func invoke(_ operation: String?, ids: [String] = [], message: String? = nil, source: Session? = nil) throws -> Data {
         guard enabled else { throw CocoaError(.featureUnsupported) }
         let task = Process()
         let output = Pipe()
@@ -96,10 +130,11 @@ struct SessionPlugin {
         DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
         defer { timeout.cancel() }
         if operation != nil {
-            struct Request: Encodable { let ids: [String]; let message: String? }
+            struct Request: Encodable { let ids: [String]; let message: String?; let projectPath: String?; let projectId: String? }
             let writer = input.fileHandleForWriting
             defer { try? writer.close() }
-            try writer.write(contentsOf: JSONEncoder().encode(Request(ids: ids, message: message)))
+            let request = Request(ids: ids, message: message, projectPath: source?.projectPath, projectId: source?.projectId)
+            try writer.write(contentsOf: JSONEncoder().encode(request))
         }
         let data = try output.fileHandleForReading.readToEnd() ?? Data()
         task.waitUntilExit()

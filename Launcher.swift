@@ -3,7 +3,7 @@ import Carbon
 import ApplicationServices
 import CoreServices
 
-struct Item { var title: String; var subtitle: String; var preview: String = ""; var opensApp: Bool = false; var session: SessionID? = nil; var action: () -> Void }
+struct Item { var title: String; var subtitle: String; var preview: String = ""; var opensApp: Bool = false; var session: SessionID? = nil; var projectAction: SessionProjectAction? = nil; var projectTag: SessionProjectTag? = nil; var action: () -> Void }
 
 struct SearchApp: Equatable {
     let name: String
@@ -108,10 +108,56 @@ struct SearchName: Equatable {
     }
 }
 
+// AppKit resizes the existing field editor when ss p changes the bar height.
+// Reapply the centered inset without replacing the editor or its selection.
+private final class SearchBarField: NSTextField {
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        SparkTheme.colors.drawStrip(in: bounds, flipped: isFlipped)
+    }
+
+    override func layout() {
+        super.layout()
+        guard let editor = currentEditor() as? NSTextView,
+              let clip = editor.superview as? NSClipView, clip.superview === self,
+              let rect = cell?.drawingRect(forBounds: bounds) else { return }
+        if clip.frame.size != rect.size || abs(clip.frame.midY - rect.midY) > 0.5 {
+            clip.frame = rect
+        }
+        if editor.frame.height != rect.height { editor.frame.size.height = rect.height }
+    }
+}
+
+// Keep the full search bar clickable, with one centered line for both
+// the placeholder and AppKit's shared field editor.
+private final class SearchBarCell: NSTextFieldCell {
+    override func drawingRect(forBounds bounds: NSRect) -> NSRect {
+        var rect = super.drawingRect(forBounds: bounds)
+        guard let font else { return rect }
+        let height = min(rect.height, ceil(NSLayoutManager().defaultLineHeight(for: font)))
+        rect.origin.y = bounds.midY - height / 2
+        rect.size.height = height
+        return rect
+    }
+
+    override func select(withFrame frame: NSRect, in view: NSView, editor: NSText,
+                         delegate: Any?, start: Int, length: Int) {
+        super.select(withFrame: drawingRect(forBounds: frame), in: view, editor: editor,
+                     delegate: delegate, start: start, length: length)
+    }
+
+    override func edit(withFrame frame: NSRect, in view: NSView, editor: NSText,
+                       delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: drawingRect(forBounds: frame), in: view, editor: editor,
+                   delegate: delegate, event: event)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSTextViewDelegate {
     func windowDidResignKey(_ notification: Notification) {
         if panel.isVisible { hidePanel() }
     }
+    private var terminal: QuickTerminal?
     var panel: NSPanel!
     var field: NSTextField!
     var table: NSTableView!
@@ -124,14 +170,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     private var displayedAppQuery: String?
     private var scanningApps = false
     private var refreshPending = false
-    var apps: [SearchApp] = []
+    private var indexedApps: [SearchApp] = []
+    private var apps: [SearchApp] = []
+    private var runningPaths = Set<String>()
     private lazy var appChoices = UserDefaults.standard.dictionary(forKey: "appChoices") as? [String: String] ?? [:]
     var hotKeyRef: EventHotKeyRef?
     var translateTask: URLSessionDataTask?
     var lastQuery = ""
-    var cmdDownTime: Date?
-    var lastCmdTap: Date?
-    var cmdWasDown = false
+    private var commandTap = CommandTap()
     var translateCache: [String: (translated: String, source: String)] = [:]
     var debounceTimer: Timer?
     var chromeTabsApp: NSRunningApplication?
@@ -141,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var chromeTabsLoading = false
     var eventTap: CFMachPort?
     var previousInputSourceID: String?
+    private var panelGeneration = 0
     var previousApp: NSRunningApplication?
     var snippetHotKeyRef: EventHotKeyRef?
     var captureHotKeyRef: EventHotKeyRef?
@@ -222,7 +269,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 tabs.selectTabViewItem(at: next)
             }
         }
-        apps = Self.scanApps(folders: loadConfig().appFolders)
+        let config = loadConfig()
+        config.theme.activate()
+        indexedApps = Self.scanApps(folders: config.appFolders, usedPaths: Array(usageCounts.keys))
+        updateRunningApps()
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(runningAppsChanged(_:)),
+                                                              name: name, object: nil)
+        }
         startClipboardWatcher()
         startAutoUpdateWatcher()
         buildPanel()
@@ -292,8 +346,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 self.restorePreviousApp()
                 return nil
             }
-            if event.modifierFlags.contains([.command, .shift]) && event.keyCode == 51
-                && (self.field.stringValue == "ai" || self.field.stringValue == "/ai") {
+            if event.modifierFlags.contains([.command, .shift]) && event.keyCode == 51,
+               self.panel.isKeyWindow, self.displayedAppQuery == nil, !self.snippetMode,
+               self.lastQuery == "ai" || self.lastQuery == "/ai" {
                 let row = max(self.table.selectedRow, 0)
                 var hist = self.loadAIHistory()
                 if row < hist.count {
@@ -336,6 +391,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
     }
 
+    // Include regular apps launched directly from a project, even before a disk scan completes.
+    private func updateRunningApps() {
+        let indexed = Set(indexedApps.map(\.path))
+        var extra = [SearchApp]()
+        runningPaths.removeAll(keepingCapacity: true)
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+            guard let url = app.bundleURL, url.pathExtension.lowercased() == "app",
+                  runningPaths.insert(url.path).inserted, !indexed.contains(url.path) else { continue }
+            let file = url.deletingPathExtension().lastPathComponent
+            extra.append(SearchApp(name: app.localizedName ?? file, path: url.path,
+                                   aliases: [file], bundleID: app.bundleIdentifier ?? ""))
+        }
+        apps = indexedApps + extra.sorted { $0.name < $1.name }
+    }
+
+    @objc private func runningAppsChanged(_ note: Notification) {
+        guard panel?.isVisible == true else { return }
+        updateRunningApps()
+        refreshVisibleAppResults()
+    }
+
+    private func refreshVisibleAppResults() {
+        guard panel.isVisible, let query = displayedAppQuery else { return }
+        let row = table.selectedRow
+        let selected = items.indices.contains(row) ? items[row] : nil
+        showAppResults(query, preserving: selected)
+    }
+
     private func refreshApps() {
         if scanningApps {
             refreshPending = true
@@ -343,8 +426,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         scanningApps = true
         let folders = loadConfig().appFolders
+        let usedPaths = Array(usageCounts.keys)
         DispatchQueue.global(qos: .userInitiated).async {
-            let updated = AppDelegate.scanApps(folders: folders)
+            let updated = AppDelegate.scanApps(folders: folders, usedPaths: usedPaths)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.scanningApps = false
@@ -353,17 +437,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     self.refreshApps()
                     return
                 }
-                guard updated != self.apps else { return }
-                self.apps = updated
-                guard self.panel.isVisible, let query = self.displayedAppQuery else { return }
-                let row = self.table.selectedRow
-                let selected = self.items.indices.contains(row) ? self.items[row] : nil
-                self.showAppResults(query, preserving: selected)
+                guard updated != self.indexedApps else { return }
+                self.indexedApps = updated
+                self.updateRunningApps()
+                self.refreshVisibleAppResults()
             }
         }
     }
 
-    nonisolated static func scanApps(folders: [String]) -> [SearchApp] {
+    nonisolated static func scanApps(folders: [String], usedPaths: [String] = []) -> [SearchApp] {
         let fm = FileManager.default
         let metadataKeys = [kMDItemKeywords as String, "kMDItemAlternateNames"]
         var apps = [SearchApp]()
@@ -406,6 +488,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 apps.append(SearchApp(name: name, path: path, aliases: aliases, bundleID: bundleID))
             }
         }
+        // Reuse existing launch history for local builds without crawling source directories.
+        let indexed = Set(apps.map(\.path))
+        for path in usedPaths where !indexed.contains(path) && path.hasSuffix(".app") {
+            guard path.hasPrefix("/"), !path.hasPrefix("/Volumes/"), !path.contains("/.Trash/"),
+                  !path.contains("/AppTranslocation/"), let bundle = Bundle(path: path),
+                  let executable = bundle.executablePath, fm.isExecutableFile(atPath: executable) else { continue }
+            let aliases = ["CFBundleDisplayName", "CFBundleName"].compactMap { bundle.object(forInfoDictionaryKey: $0) as? String }
+            apps.append(SearchApp(name: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent,
+                                  path: path, aliases: aliases, bundleID: bundle.bundleIdentifier ?? ""))
+        }
         return apps.sorted { $0.name.lowercased() < $1.name.lowercased() }
     }
 
@@ -418,14 +510,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
-        panel.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 0.98) // Gruvbox bg #282828
         panel.isMovableByWindowBackground = true
+        panel.acceptsMouseMovedEvents = true
         panel.delegate = self
 
-        field = NSTextField(frame: NSRect(x: 16, y: 356, width: 608, height: 48))
+        field = SearchBarField(frame: NSRect(x: 16, y: 356, width: 608, height: 48))
+        field.cell = SearchBarCell(textCell: "")
+        field.isEditable = true
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
         field.font = NSFont.monospacedSystemFont(ofSize: 24, weight: .regular)
-        field.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1) // #ebdbb2
-        field.backgroundColor = NSColor(red: 0.235, green: 0.220, blue: 0.212, alpha: 1) // #3c3836
         field.isBordered = false
         field.drawsBackground = true
         field.placeholderString = "Search"
@@ -443,8 +537,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         table.dataSource = self
         table.delegate = self
         table.rowHeight = 44
-        table.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 1)
-        scroll.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 1)
         scroll.drawsBackground = true
         table.target = self
         table.doubleAction = #selector(activateSelected)
@@ -456,18 +548,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         previewView = NSTextView(frame: previewScroll.bounds)
         previewView.isEditable = false
         previewView.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        previewView.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-        previewView.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
         previewView.textContainerInset = NSSize(width: 10, height: 10)
         previewScroll.documentView = previewView
         previewScroll.hasVerticalScroller = true
         previewScroll.isHidden = true
         panel.contentView?.addSubview(previewScroll)
+        applyPanelColors()
+        NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self] event in
+            guard let self, event.window === self.panel, self.board.sidebar.superview != nil else { return event }
+            if event.type == .leftMouseDown { self.board.sidebar.cancelHover(); return event }
+            guard self.projectPrompt == nil, !self.board.reader.visible, !self.board.editing,
+                  event.deltaX != 0 || event.deltaY != 0 else { return event }
+            let location = event.locationInWindow
+            self.board.sidebar.scheduleHover { [weak self] in
+                guard let self, self.panel.isVisible else { return }
+                if self.board.visible || self.board.live.visible {
+                    self.board.hover(at: location)
+                } else if self.board.sidebar.inList {
+                    let point = self.table.convert(location, from: nil)
+                    let row = self.table.row(at: point)
+                    if self.table.visibleRect.contains(point), row != self.table.selectedRow,
+                       self.items.indices.contains(row), self.items[row].session != nil {
+                        self.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    }
+                }
+            }
+            return event
+        }
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.panel.isVisible else { return event }
+            self.cancelCommandTap()
+            if let terminal = self.terminal, !terminal.isHidden, event.window === self.panel {
+                let consumed = terminal.handle(event) {
+                    terminal.removeFromSuperview()
+                    self.terminal = nil
+                    self.hidePanel()
+                }
+                return consumed ? nil : event
+            }
+            self.board.sidebar.cancelHover()
+            if self.chatReader.handle(event) { return nil }
             if self.handleSessionKey(event) { return nil }
             if self.board.visible { return event }
-            if event.keyCode == 48, self.previewScroll?.isHidden == false {
+            guard event.window === self.panel, self.previewScroll?.isHidden == false else { return event }
+            // The read-only answer bypasses the search field's cancelOperation.
+            if event.keyCode == kVK_Escape, self.panel.firstResponder === self.previewView {
+                self.hidePanel()
+                return nil
+            }
+            if event.keyCode == kVK_Tab {
                 if self.panel.firstResponder === self.previewView {
                     self.panel.makeFirstResponder(self.field)
                 } else {
@@ -482,27 +611,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func registerHotKey() {
-        // Double-tap Command to toggle. Needs Accessibility permission
+        // Double-tap Command to return to the command bar. Needs Accessibility permission
         // (System Settings > Privacy & Security > Accessibility) for the
         // global monitor to receive events while other apps are active.
         let handler: (NSEvent) -> Void = { [weak self] event in
             guard let self else { return }
-            let cmdDown = event.modifierFlags.contains(.command)
-            let otherMods = event.modifierFlags.intersection([.shift, .option, .control])
-            if cmdDown && !self.cmdWasDown && otherMods.isEmpty {
-                self.cmdDownTime = Date()
-            } else if !cmdDown && self.cmdWasDown {
-                if let down = self.cmdDownTime, Date().timeIntervalSince(down) < 0.35 {
-                    if let last = self.lastCmdTap, Date().timeIntervalSince(last) < 0.5 {
-                        self.lastCmdTap = nil
-                        DispatchQueue.main.async { self.togglePanel() }
-                    } else {
-                        self.lastCmdTap = Date()
-                    }
-                }
-                self.cmdDownTime = nil
+            let flags = event.modifierFlags
+            if self.commandTap.flags(at: event.timestamp, command: flags.contains(.command),
+                                     otherModifiers: !flags.intersection([.shift, .option, .control]).isEmpty) {
+                DispatchQueue.main.async { self.handleDoubleCommand() }
             }
-            self.cmdWasDown = cmdDown
         }
         flagsHandler = handler
         // Ask for Accessibility permission if not granted yet
@@ -560,20 +678,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         // Any real key press between taps cancels the double-tap
         // (e.g. two quick Cmd+V must not summon the panel).
         NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
-            self?.lastCmdTap = nil
-            self?.cmdDownTime = nil
+            self?.cancelCommandTap()
         }
+    }
+
+    func cancelCommandTap() {
+        commandTap.cancel()
     }
 
 
     // Auto-update: watch the source file; when it changes, rebuild + relaunch
     // so small tweaks need no manual compile/sign/restart.
     var lastSourceMTime: Date?
+    private var autoUpdate: Process?
     func startAutoUpdateWatcher() {
         let src = NSHomeDirectory() + "/Desktop/repo/launcher/Launcher.swift"
         lastSourceMTime = (try? FileManager.default.attributesOfItem(atPath: src))?[.modificationDate] as? Date
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            guard let self else { return }
+            // Leave a newer mtime pending while the current build finishes.
+            guard let self, self.autoUpdate?.isRunning != true else { return }
             let mtime = (try? FileManager.default.attributesOfItem(atPath: src))?[.modificationDate] as? Date
             guard let mtime, let last = self.lastSourceMTime, mtime > last else { return }
             self.lastSourceMTime = mtime
@@ -582,7 +705,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             p.executableURL = URL(fileURLWithPath: "/bin/bash")
             p.arguments = [script]
             p.environment = ProcessInfo.processInfo.environment.merging(["LAUNCHER_AUTO_UPDATE": "1"]) { $1 }
-            try? p.run()
+            do {
+                try p.run()
+                self.autoUpdate = p
+            } catch {
+                NSLog("Spark update failed to start: %@", error.localizedDescription)
+            }
         }
     }
 
@@ -590,31 +718,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     func togglePanel() { panel.isVisible ? hidePanel() : showPanel() }
 
+    // The shared field can be visible behind an overlay, or be a reply box.
+    // Classify by the active view, never by the text currently in the field.
+    private var primaryInputPurpose: SparkInputPurpose {
+        if projectPrompt != nil { return .form }
+        if terminal?.isHidden == false { return .output }
+        if board.reader.visible { return .reader }
+        if board.visible || board.sidebar.composing || !field.isEnabled { return .reply }
+        return .command
+    }
+
+    private func handleDoubleCommand() {
+        guard panel.isVisible else { showPanel(); return }
+        guard panel.isKeyWindow, (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
+        let focused = panel.firstResponder === field || field.currentEditor() != nil
+        let editable = field.isEditable && field.isEnabled && !field.isHiddenOrHasHiddenAncestor
+        switch primaryInputPurpose.doubleCommand(focused: focused, editable: editable) {
+        case .ignore: return
+        case .hide: hidePanel()
+        case .focus:
+            board.sidebar.cancelHover()
+            if board.sidebar.focused { board.sidebar.leave() }
+            if field.currentEditor() == nil { panel.makeFirstResponder(field) }
+            if !previewScroll.isHidden { refreshFocusHint() }
+        }
+    }
+
     // MARK: - Config & AI small functions
-    struct LauncherConfig: Codable { var apiKey: String = ""; var model: String = "gemini-3.5-flash-lite"; var systemPrompt: String = "You are a small helper. Output only the requested code or text, no explanation, no markdown fences."
+    struct SparkConfig: Codable {
+        var apiKey = ""
+        var model = "gemini-3.5-flash-lite"
+        var systemPrompt = "You are a small helper. Output only the requested code or text, no explanation, no markdown fences."
         var appFolders: [String] = ["/Applications", "/System/Applications", "~/Applications",
                                     "/System/Applications/Utilities", "/Applications/Utilities",
                                     "/System/Library/CoreServices"]
-        enum CodingKeys: String, CodingKey { case apiKey, model, systemPrompt, appFolders }
+        var theme: SparkTheme = .gruvbox
+        enum CodingKeys: String, CodingKey { case apiKey, model, systemPrompt, appFolders, theme }
         init() {}
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            theme = (try? c.decode(SparkTheme.self, forKey: .theme)) ?? .gruvbox
             apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
             model = try c.decodeIfPresent(String.self, forKey: .model) ?? "gemini-3.5-flash-lite"
             systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? systemPrompt
             appFolders = try c.decodeIfPresent([String].self, forKey: .appFolders) ?? appFolders
         }
     }
-    func loadConfig() -> LauncherConfig {
+    func loadConfig() -> SparkConfig {
         let path = dataPath("config.json")
         if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           let cfg = try? JSONDecoder().decode(LauncherConfig.self, from: data) { return cfg }
-        return LauncherConfig()
+           let cfg = try? JSONDecoder().decode(SparkConfig.self, from: data) { return cfg }
+        return SparkConfig()
     }
-    func saveConfig(_ cfg: LauncherConfig) {
-        let path = dataPath("config.json")
-        if let data = try? JSONEncoder().encode(cfg) { try? data.write(to: URL(fileURLWithPath: path)) }
+    func saveConfig(_ cfg: SparkConfig) throws {
+        let url = URL(fileURLWithPath: dataPath("config.json"))
+        try JSONEncoder().encode(cfg).write(to: url, options: .atomic)
     }
+    var configThemePicker: ThemePicker?
     var configWindow: NSWindow?
     var configKeyField: NSTextField?
     var configModelField: NSTextField?
@@ -623,6 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var configLayoutsView: NSTextView?
     var configTabs: NSTabView?
     private var pluginList: NSScrollView?
+    private lazy var chatReader = ChatReader(self)
     lazy var plugins = SessionPlugin.installed()
 
     private func addPluginsTab(to tabs: NSTabView) {
@@ -632,7 +793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let install = NSButton(title: "Install…", target: self, action: #selector(installPlugin))
         install.frame = NSRect(x: 8, y: 330, width: 96, height: 32)
         view.addSubview(install)
-        let hint = NSTextField(wrappingLabelWithString: "Choose an extracted .launcherplugin folder. Enabled plugins run local programs when you use ss.")
+        let hint = NSTextField(wrappingLabelWithString: "Choose an extracted .launcherplugin folder. Enabled plugins run local programs when you use their commands.")
         hint.frame = NSRect(x: 12, y: 278, width: 400, height: 46)
         hint.font = .systemFont(ofSize: 12)
         view.addSubview(hint)
@@ -697,13 +858,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         } catch { NSAlert(error: error).runModal() }
     }
 
-    func openConfig() {
+    func openConfig(showTheme: Bool = false) {
         let cfg = loadConfig()
+        if cfg.theme != SparkTheme.current { applyTheme(cfg.theme) }
         if configWindow == nil {
             let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 440),
                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            win.title = "Launcher 设置"
-            win.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 1)
+            win.title = "Spark 设置"
             win.isReleasedWhenClosed = false
             let tabs = NSTabView(frame: NSRect(x: 12, y: 12, width: 456, height: 416))
             let aiTab = NSTabViewItem(identifier: "ai"); aiTab.label = "AI"
@@ -718,10 +879,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             win.contentView?.addSubview(tabs)
             configTabs = tabs
             addPluginsTab(to: tabs)
+            addThemeTab(to: tabs)
             func label(_ text: String, _ y: CGFloat) {
                 let l = NSTextField(labelWithString: text)
                 l.frame = NSRect(x: 12, y: y, width: 416, height: 18)
-                l.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
                 l.font = NSFont.systemFont(ofSize: 12)
                 aiView.addSubview(l)
             }
@@ -729,8 +890,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 let f: NSTextField = secure ? NSSecureTextField() : NSTextField()
                 f.frame = NSRect(x: 12, y: y, width: 416, height: 32)
                 f.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
-                f.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-                f.backgroundColor = NSColor(red: 0.235, green: 0.220, blue: 0.212, alpha: 1)
                 f.isBordered = false; f.drawsBackground = true
                 f.delegate = self
                 aiView.addSubview(f)
@@ -744,8 +903,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let pscroll = NSScrollView(frame: NSRect(x: 12, y: 90, width: 416, height: 105))
             let ptv = NSTextView(frame: pscroll.bounds)
             ptv.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-            ptv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-            ptv.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
             ptv.delegate = self
             pscroll.documentView = ptv
             pscroll.hasVerticalScroller = true
@@ -754,14 +911,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             label("Auto-saves. Close the window when done.", 60)
             let fl = NSTextField(labelWithString: "App folders, one per line")
             fl.frame = NSRect(x: 12, y: 345, width: 416, height: 18)
-            fl.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
             fl.font = NSFont.systemFont(ofSize: 12)
             appsView.addSubview(fl)
             let fscroll = NSScrollView(frame: NSRect(x: 12, y: 90, width: 416, height: 245))
             let ftv = NSTextView(frame: fscroll.bounds)
             ftv.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-            ftv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-            ftv.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
             ftv.delegate = self
             fscroll.documentView = ftv
             fscroll.hasVerticalScroller = true
@@ -769,19 +923,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             configFoldersView = ftv
             let fh = NSTextField(labelWithString: "Changes apply next launch. CoreServices only contributes Finder.")
             fh.frame = NSRect(x: 12, y: 60, width: 416, height: 18)
-            fh.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
             fh.font = NSFont.systemFont(ofSize: 12)
             appsView.addSubview(fh)
             let ll = NSTextField(labelWithString: "Layouts JSON: name + app slots (x/y/w/h as 0-1 fractions)")
             ll.frame = NSRect(x: 12, y: 345, width: 416, height: 18)
-            ll.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
             ll.font = NSFont.systemFont(ofSize: 12)
             layoutsView.addSubview(ll)
             let lscroll = NSScrollView(frame: NSRect(x: 12, y: 90, width: 416, height: 245))
             let ltv = NSTextView(frame: lscroll.bounds)
             ltv.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-            ltv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-            ltv.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
             ltv.delegate = self
             lscroll.documentView = ltv
             lscroll.hasVerticalScroller = true
@@ -789,16 +939,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             configLayoutsView = ltv
             let lh = NSTextField(labelWithString: "Auto-saves when valid JSON. Used by lo <name>.")
             lh.frame = NSRect(x: 12, y: 60, width: 416, height: 18)
-            lh.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1)
             lh.font = NSFont.systemFont(ofSize: 12)
             layoutsView.addSubview(lh)
             win.center()
+            applyEditorColors(to: win)
             configWindow = win
         }
         if configTabs == nil {
             configTabs = configWindow?.contentView?.subviews.first { $0 is NSTabView } as? NSTabView
         }
         refreshPlugins()
+        configThemePicker?.selectedTheme = cfg.theme
+        if showTheme { configTabs?.selectTabViewItem(withIdentifier: "theme") }
         configKeyField?.stringValue = cfg.apiKey
         configModelField?.stringValue = cfg.model
         configPromptView?.string = cfg.systemPrompt
@@ -814,10 +966,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         configWindow?.level = .floating
         configWindow?.makeKeyAndOrderFront(nil)
         configWindow?.orderFrontRegardless()
+        if let picker = configThemePicker, picker.window != nil {
+            configWindow?.makeFirstResponder(picker)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             NSApp.activate(ignoringOtherApps: true)
             self?.configWindow?.makeKeyAndOrderFront(nil)
-            self?.configWindow?.makeFirstResponder(self?.configTabs)
+            if let picker = self?.configThemePicker, picker.window != nil {
+                self?.configWindow?.makeFirstResponder(picker)
+            } else {
+                self?.configWindow?.makeFirstResponder(self?.configTabs)
+            }
         }
     }
     func persistConfig() {
@@ -828,7 +987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if let folders = configFoldersView?.string {
             cfg.appFolders = folders.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         }
-        saveConfig(cfg)
+        try? saveConfig(cfg)
         if let text = configLayoutsView?.string,
            let data = text.data(using: .utf8),
            (try? JSONSerialization.jsonObject(with: data)) != nil {
@@ -959,12 +1118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 420),
                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
             win.title = "Snippet"
-            win.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 1)
             win.isReleasedWhenClosed = false
             let title = NSTextField(frame: NSRect(x: 16, y: 360, width: 528, height: 36))
             title.font = NSFont.monospacedSystemFont(ofSize: 18, weight: .bold)
-            title.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-            title.backgroundColor = NSColor(red: 0.235, green: 0.220, blue: 0.212, alpha: 1)
             title.isBordered = false; title.drawsBackground = true
             title.placeholderString = "title（Tab 跳到内容）"
             title.delegate = self
@@ -973,8 +1129,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let scroll = NSScrollView(frame: NSRect(x: 16, y: 16, width: 528, height: 330))
             let tv = NSTextView(frame: scroll.bounds)
             tv.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
-            tv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-            tv.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
             tv.delegate = self
             scroll.documentView = tv
             scroll.hasVerticalScroller = true
@@ -983,11 +1137,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             title.nextKeyView = tv
             tv.nextKeyView = title
             win.center()
+            applyEditorColors(to: win)
             snippetEditor = win
         }
         snippetTitleField?.stringValue = snip.name
         if let tv = snippetContentView {
-            let fg = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
+            let fg = SparkTheme.colors.text
             tv.isRichText = true
             tv.drawsBackground = true
             tv.textStorage?.setAttributedString(NSAttributedString(
@@ -1032,18 +1187,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 340),
                                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
                 win.title = "AI 解释"
-                win.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 1)
                 win.isReleasedWhenClosed = false
                 let scroll = NSScrollView(frame: NSRect(x: 16, y: 16, width: 488, height: 292))
                 let tv = NSTextView(frame: scroll.bounds)
                 tv.isEditable = false
                 tv.font = NSFont.systemFont(ofSize: 14)
-                tv.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
-                tv.backgroundColor = NSColor(red: 0.114, green: 0.125, blue: 0.122, alpha: 1)
                 scroll.documentView = tv
                 scroll.hasVerticalScroller = true
                 win.contentView?.addSubview(scroll)
                 self.explainTextView = tv
+                self.applyEditorColors(to: win)
                 self.explainWindow = win
             }
             self.explainTextView?.string = "解释中…\n\n" + text
@@ -1051,7 +1204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             self.explainWindow?.makeKeyAndOrderFront(nil)
             let cfg = self.loadConfig()
             guard !cfg.apiKey.isEmpty else {
-                self.explainTextView?.string = "先在 Launcher 输入 cfg 填 API key"
+                self.explainTextView?.string = "先在 Spark 输入 cfg 填 API key"
                 return
             }
             var req = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")!)
@@ -1136,13 +1289,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func hidePanel(restoreFocus: Bool = true, keepPreviousApp: Bool = false) {
+        projectPrompt?.dismiss()
+        projectPrompt = nil
+        chatReader.reset()
         board.hide()
+        board.sidebar.resetCache()
         sessionFilter = nil
         snippetMode = false
         snippetViaSemicolon = false
         field.placeholderString = "Search"
         panel.orderOut(nil)
-        // Return focus to the app that was frontmost before Launcher opened,
+        // Return focus to the app that was frontmost before Spark opened,
         // unless the action itself opened another app (then that app is
         // already frontmost and this is a no-op in practice).
         if restoreFocus, let prev = previousApp, prev.bundleIdentifier != Bundle.main.bundleIdentifier {
@@ -1177,16 +1334,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
 
     func showPanel() {
-        if board.visible { board.hide() }
+        panelGeneration += 1
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previousApp = front
+        }
+        chatReader.reset()
+        if board.visible || board.live.visible || board.sidebar.inList { board.hide() }
         sessionResults = nil
+        board.projects.resetOrder()
+        updateRunningApps()
         refreshApps()
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: f.midX - 320, y: f.midY - 80))
-        }
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.bundleIdentifier != Bundle.main.bundleIdentifier {
-            previousApp = front
         }
         if previousInputSourceID == nil,
            let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
@@ -1201,6 +1362,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 break
             }
         }
+        // Hiding Spark does not discard an active command or its result.
+        terminal?.isHidden = snippetMode
+        if let terminal, !snippetMode {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            terminal.focus()
+            return
+        }
         // Keep an app search across opens, but always clear clipboard
         // mode so its history is fresh.
         if field.stringValue.lowercased().hasPrefix("/c") {
@@ -1211,6 +1380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
         field.selectText(nil)
+        if previewScroll.layer?.borderWidth == 2 { refreshFocusHint() }
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -1220,7 +1390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     func textDidChange(_ notification: Notification) {
         if let tv = snippetContentView, notification.object as? NSTextView === tv {
-            let fg = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
+            let fg = SparkTheme.colors.text
             tv.typingAttributes = [.foregroundColor: fg,
                                    .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)]
             if let storage = tv.textStorage, storage.length > 0 {
@@ -1234,6 +1404,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         switch sel {
         case #selector(NSResponder.insertNewline(_:)):
+            if control === field, !snippetMode, let command = TerminalCommand(field.stringValue) {
+                guard terminal == nil, command.runnable, lastQuery == field.stringValue.trimmingCharacters(in: .whitespaces),
+                      panel.isKeyWindow, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return true }
+                field.stringValue = ""
+                lastQuery = ""
+                items = []
+                table.reloadData()
+                terminal = QuickTerminal(command: command, panel: panel)
+                return true
+            }
             if sessionFilter == nil { activateSelected() }
             return true
         case #selector(NSResponder.cancelOperation(_:)):
@@ -1266,6 +1446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     @objc func activateSelected() {
+        if !snippetMode && TerminalCommand(field.stringValue) != nil { return }
         if sessionFilter != nil && loadingSessions && !previewCommand {
             pendingSessionCommand = nil
             openWhenLoaded = true
@@ -1274,16 +1455,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let row = table.selectedRow >= 0 ? table.selectedRow : 0
         guard row < items.count else { return }
         if sessionFilter != nil {
-            if previewCommand { performSession(.overview); return }
-            if let slot = board.picking {
-                performSession(.slot(slot))
+            if let action = selectedProjectAction { showProjectPrompt(action); return }
+            if !previewingLatest, board.live.visible, board.picking != nil || board.previewIndex != nil,
+               let key = items[row].session {
+                stageSession(key)
+                return
+            }
+            if previewCommand { performSession(previewingLatest ? .select : .overview); return }
+            if board.picking != nil {
                 return
             }
             if let key = items[row].session { board.markRead(key) }
         }
         let keepOpen = items[row].subtitle == "回车生成"
         let opensApp = items[row].opensApp
+        if board.sidebar.inList {
+            board.sidebar.unmount()
+            board.sidebar.resetCache()
+        }
+        let generation = panelGeneration
         items[row].action()
+        // Window commands already hid the panel and restored the target app.
+        guard panel.isVisible else { return }
+        chatReader.reset()
         if opensApp {
             snippetMode = false
             snippetViaSemicolon = false
@@ -1306,7 +1500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             guard !settled else { return }
             settled = true
             if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-            guard let self else { return }
+            guard let self, generation == self.panelGeneration else { return }
             if !openedOther, let prev, prev.bundleIdentifier != Bundle.main.bundleIdentifier {
                 prev.activate(options: [])
             }
@@ -1365,6 +1559,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     struct SessionList {
         let plugin: SessionPlugin
         let rows: [SessionPlugin.Session]?
+        var indexOnly = false
+        var hidden: Set<SessionID> = []
+        var keys: Set<SessionID> {
+            Set((rows ?? []).compactMap { row in row.id.map { SessionID(provider: plugin.key, id: $0) } })
+        }
     }
     var sessionResults: [SessionList]?
     var sessionFilter: String?
@@ -1372,6 +1571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var loadingSessions = false
     var openWhenLoaded = false
     var pendingSessionCommand: SessionCommand?
+    var projectPrompt: SessionProjectPrompt?
 
     func agentStatusItems(includeSetup: Bool = true) -> [Item] {
         struct AgentStatus: Codable { var source: String; var state: String; var cwd: String; var at: Double; var link: String? }
@@ -1401,7 +1601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return Item(title: "\(icon) \(e.source) · \(e.state)",
                         subtitle: "\(e.cwd) · \(mins) 分钟前" + ((e.link?.isEmpty == false) ? " · 回车打开对话" : " · 回车打开 Terminal")) {
                 if let link = e.link, !link.isEmpty, let url = URL(string: link) {
-                    NSWorkspace.shared.open(url)
+                    SessionLink.open(url)
                 } else {
                     NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
                 }
@@ -1436,8 +1636,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         ("/l3", "/m l3", "Tile window in right third"),
     ]
 
+    // Check before trimming so deleting the separator returns to app search.
+    private static func hasCommandSpace(_ raw: String) -> Bool {
+        raw.drop(while: { $0.isWhitespace }).contains(" ")
+    }
+
     func update(query raw: String) {
         var q = raw.trimmingCharacters(in: .whitespaces)
+        let commandMode = q.hasPrefix("/") || Self.hasCommandSpace(raw)
         if !snippetMode, let shortcut = Self.commandShortcuts.first(where: { $0.alias == q.lowercased() }) {
             q = shortcut.command
         }
@@ -1451,20 +1657,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             if lowerQ == alias { q = canon; break }
             if lowerQ.hasPrefix(alias + " ") { q = canon + String(q.dropFirst(alias.count)); break }
         }
-        if q.lowercased() == "bm" || q.lowercased().hasPrefix("bm ") {
+        if commandMode && (q.lowercased() == "bm" || q.lowercased().hasPrefix("bm ")) {
             q = "/b" + String(q.dropFirst(2))
         }
-        if q.lowercased() == "cb" || q.lowercased().hasPrefix("cb ") {
+        if commandMode && (q.lowercased() == "cb" || q.lowercased().hasPrefix("cb ")) {
             q = "/c" + String(q.dropFirst(2))
         }
-        if board.picking != nil && !(q.lowercased() == "ss" || q.lowercased().hasPrefix("ss ")) {
-            board.hide()
-        }
+        let sessionMode = commandMode && (lowerQ == "ss" || lowerQ.hasPrefix("ss "))
+        if board.live.visible && (!sessionMode || (board.picking == nil && lowerQ == "ss")) { board.stopLive() }
+        if board.sidebar.inList && !sessionMode { board.sidebar.unmount() }
+        if board.picking != nil && !sessionMode { board.hide() }
         sessionFilter = nil
         openWhenLoaded = false
         pendingSessionCommand = nil
+        if board.live.visible { board.live.pendingMoves.removeAll() }
         lastQuery = q
         translateTask?.cancel()
+
+        if snippetMode || q.hasPrefix(";") || !commandMode {
+            chatReader.reset(clearInput: false)
+        } else if chatReader.route(q) { return }
 
         // Semicolon enters snippet search (same interface/flow as Control+Y):
         // ";" lists snippets, ";title" searches by title/content, Cmd+N new, Cmd+E edit.
@@ -1490,16 +1702,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             snippetMode = false
             snippetViaSemicolon = false
         }
+        if snippetMode {
+            let kw = q.lowercased()
+            if kw == "recovery" || kw.hasPrefix("recovery ") {
+                let trash = loadTrash()
+                items = trash.map { t in
+                    let days = max(0, 30 - Int((Date().timeIntervalSince1970 - t.deletedAt) / 86400))
+                    return Item(title: t.name,
+                                subtitle: "已删除 · 还可恢复 \(days) 天 · 回车恢复") { [weak self] in
+                        guard let self else { return }
+                        var list = self.loadSnippets()
+                        list.insert(Snippet(name: t.name, content: t.content), at: 0)
+                        self.saveSnippets(list)
+                        var tr = self.loadTrash()
+                        tr.removeAll { $0.name == t.name && $0.deletedAt == t.deletedAt }
+                        self.saveTrash(tr)
+                    }
+                }
+                if items.isEmpty {
+                    items = [Item(title: "回收站是空的", subtitle: "删除的 snippet 在这里保留 30 天", action: {})]
+                }
+                table.reloadData()
+                table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                return
+            }
+            let all = loadSnippets()
+            let filtered = kw.isEmpty ? all : all.filter {
+                fuzzyScore(query: kw, target: ($0.name + " " + $0.content).lowercased()) != nil
+            }
+            items = filtered.prefix(30).map { snip in
+                Item(title: snip.name, subtitle: String(snip.content.prefix(80)).replacingOccurrences(of: "\n", with: " ") + " · 回车复制") { [weak self] in
+                    self?.copyToClipboard(snip.content)
+                }
+            }
+            if items.isEmpty {
+                items = [Item(title: "没有 snippet", subtitle: "Cmd+N 新建 · Control+Shift+Y 捕获选中文字", action: {})]
+            }
+            table.reloadData()
+            table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            return
+        }
+        if let command = TerminalCommand(raw) {
+            let hint = command.runnable ? "回车运行 · 独立 zsh · 主目录 ~ · 无交互输入" :
+                (command.command.isEmpty ? "在 t: 后输入命令，例如 t: pwd" : "请输入单行命令")
+            items = [Item(title: command.runnable ? "$ " + command.command : "临时终端", subtitle: hint, action: {})]
+            reload()
+            return
+        }
+        guard commandMode else {
+            showAppResults(raw)
+            return
+        }
         if q.lowercased() == "/help" || q.lowercased().hasPrefix("/help ") {
             let kw = String(q.dropFirst(5)).trimmingCharacters(in: .whitespaces).lowercased()
             let commands: [(String, String, String)] = [
+                ("t: <command>", "Run once in zsh · Esc closes output", "t: "),
                 ("tr <text>", "Translate Chinese / English", "tr "),
                 ("bm <keyword>", "Chrome bookmarks", "bm "),
-                ("bt <keyword>", "Chrome tabs", "bt "),
+                ("bt [keyword]", "Chrome tabs", "bt "),
                 ("ss [keyword]", "Sessions and agent status", "ss "),
-                ("ss pre", "Pinned conversations", "ss pre"),
-                ("cb", "Clipboard history", "cb"),
-                ("pq [n]", "Paste queue: paste last n items in order", "pq"),
+                ("ss alias [project]", "Project aliases · Tab to edit · ⌘N for new chat", "ss alias "),
+                ("ss pre", "Pinned conversations · HJKL move · ⌘N new chat in a free slot", "ss pre"),
+                ("ss pp [project]", "Latest four · Keep pinned positions · S switch projects · Return to pin", "ss pp"),
+                ("cb", "Clipboard history", "cb "),
+                ("pq [n]", "Paste queue: paste last n items in order", "pq "),
+                ("hide [app]", "Hide a running app (⌘H)", "hide "),
                 ("quit [app]", "Quit a running app", "quit "),
                 ("; <title>", "Snippets: search by title", ";"),
                 (";;", "Snippets: create new", ";;"),
@@ -1516,21 +1783,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 ("\($0.command) · alias \($0.alias)", $0.description, $0.alias)
             } + [
                 ("wi <keyword>", "Switch window", "wi "),
-                ("po [n]", "Move window to screen n", "po"),
-                ("mp [n]", "Move mouse to screen n", "mp"),
+                ("po [n]", "Move window to screen n", "po "),
+                ("mp [n]", "Move mouse to screen n", "mp "),
                 ("rf <keyword>", "Recent files", "rf "),
                 ("vc <keyword>", "VS Code projects", "vc "),
                 ("yt / gh / gg <keyword>", "YouTube / GitHub / Google search", "gg "),
-                ("ai <prompt>", "AI generate small text/code", "ai "),
-                ("cfg", "Settings: AI, apps, layouts and plugins", "cfg"),
+                ("ai [prompt]", "AI history or generation", "ai "),
+                ("cfg", "Settings: theme, AI, apps, layouts and plugins", "cfg "),
+                ("cfg theme", "Preview and switch color themes", "cfg theme"),
                 ("<url>?a=1&b=2", "Open URL, edit query params below", ""),
-                ("lock / sleep / restart", "System commands", ""),
+                ("lock / sleep / restart", "System commands · press Space after the name", ""),
             ]
             let shown = kw.isEmpty ? commands : commands.filter {
                 $0.0.lowercased().contains(kw) || $0.1.lowercased().contains(kw)
             }
             items = shown.map { cmd in
-                Item(title: cmd.0, subtitle: cmd.1) { [weak self] in
+                let name = cmd.2.prefix { $0 != " " }
+                let hint = !name.isEmpty && name.allSatisfy(\.isLetter) ? " · \(name) + Space" : ""
+                return Item(title: cmd.0, subtitle: cmd.1 + hint) { [weak self] in
                     guard !cmd.2.isEmpty else { return }
                     DispatchQueue.main.async {
                         self?.showPanel()
@@ -1625,8 +1895,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             }
             reload(); return
         }
-        if q == "cfg" || q == "/cfg" {
-            items = [Item(title: "Launcher 设置", subtitle: "回车打开配置（API key / 模型）") { [weak self] in self?.openConfig() }]
+        let showTheme = lowerQ == "cfg theme" || lowerQ == "/cfg theme"
+        if lowerQ == "cfg" || lowerQ == "/cfg" || showTheme {
+            let subtitle = showTheme ? "回车预览和切换主题" : "回车打开设置（主题 / AI / 应用 / 布局 / 插件）"
+            items = [Item(title: showTheme ? "Spark 主题" : "Spark 设置", subtitle: subtitle) { [weak self] in
+                self?.openConfig(showTheme: showTheme)
+            }]
             reload(); return
         }
         if q == "ai --clear" || q == "/ai --clear" {
@@ -1655,54 +1929,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             } else {
                 let result = aiResult
                 items = [Item(title: String(result.prefix(80)).replacingOccurrences(of: "\n", with: " "),
-                              subtitle: aiLoading ? "生成中…" : "回车复制结果") {
+                              subtitle: aiLoading ? "生成中…" : "回车复制结果", preview: aiLoading ? "" : result) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(result, forType: .string)
                 }]
             }
             reload(); return
         }
-        if snippetMode {
-            let kw = q.lowercased()
-            if kw == "recovery" || kw.hasPrefix("recovery ") {
-                let trash = loadTrash()
-                items = trash.map { t in
-                    let days = max(0, 30 - Int((Date().timeIntervalSince1970 - t.deletedAt) / 86400))
-                    return Item(title: t.name,
-                                subtitle: "已删除 · 还可恢复 \(days) 天 · 回车恢复") { [weak self] in
-                        guard let self else { return }
-                        var list = self.loadSnippets()
-                        list.insert(Snippet(name: t.name, content: t.content), at: 0)
-                        self.saveSnippets(list)
-                        var tr = self.loadTrash()
-                        tr.removeAll { $0.name == t.name && $0.deletedAt == t.deletedAt }
-                        self.saveTrash(tr)
-                    }
-                }
-                if items.isEmpty {
-                    items = [Item(title: "回收站是空的", subtitle: "删除的 snippet 在这里保留 30 天", action: {})]
-                }
-                table.reloadData()
-                table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                return
-            }
-            let all = loadSnippets()
-            let filtered = kw.isEmpty ? all : all.filter {
-                fuzzyScore(query: kw, target: ($0.name + " " + $0.content).lowercased()) != nil
-            }
-            items = filtered.prefix(30).map { snip in
-                Item(title: snip.name, subtitle: String(snip.content.prefix(80)).replacingOccurrences(of: "\n", with: " ") + " · 回车复制") { [weak self] in
-                    self?.copyToClipboard(snip.content)
-                }
-            }
-            if items.isEmpty {
-                items = [Item(title: "没有 snippet", subtitle: "Cmd+N 新建 · Control+Shift+Y 捕获选中文字", action: {})]
-            }
-            table.reloadData()
-            table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-            return
-        }
-        if q.lowercased().hasPrefix("muse ") {
+        if q.lowercased() == "muse" || q.lowercased().hasPrefix("muse ") {
             let msg = String(q.dropFirst(4)).trimmingCharacters(in: .whitespaces)
             if msg.isEmpty {
                 items = [Item(title: "muse <message>", subtitle: "Send to Muse main chat", action: {})]
@@ -1754,24 +1988,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
 
-        if q.lowercased() == "ss" || (q.lowercased().hasPrefix("ss ") && plugins.contains(where: { $0.enabled })) {
+        if sessionMode {
             showSessions(String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces))
             return
         }
-        if q.lowercased() == "quit" || q.lowercased().hasPrefix("quit ") {
-            let kw = String(q.dropFirst(4)).trimmingCharacters(in: .whitespaces).lowercased()
+        let appCommand = lowerQ.prefix { $0 != " " }
+        if appCommand == "hide" || appCommand == "quit" {
+            let hiding = appCommand == "hide"
+            let kw = lowerQ.dropFirst(appCommand.count).trimmingCharacters(in: .whitespaces)
             let running = NSWorkspace.shared.runningApplications.filter {
                 $0.activationPolicy == .regular &&
                 $0.bundleIdentifier != Bundle.main.bundleIdentifier &&
+                (!hiding || !$0.isHidden) &&
                 (kw.isEmpty || ($0.localizedName ?? "").lowercased().contains(kw))
             }
             items = running.map { app in
-                Item(title: "Quit \(app.localizedName ?? "?")", subtitle: "回车关闭这个 app") {
+                if hiding {
+                    return Item(title: "Hide \(app.localizedName ?? "?")", subtitle: "回车隐藏这个 app（⌘H），保持运行") { [weak self] in
+                        // Restoring focus to the app we just hid would reveal it again.
+                        if self?.previousApp == app { self?.previousApp = nil }
+                        app.hide()
+                    }
+                }
+                return Item(title: "Quit \(app.localizedName ?? "?")", subtitle: "回车关闭这个 app") {
                     app.terminate()
                 }
             }
             if items.isEmpty {
-                items = [Item(title: "没有匹配的运行中 app", subtitle: "quit 后面跟 app 名", action: {})]
+                let title = hiding ? "没有匹配的可隐藏 app" : "没有匹配的运行中 app"
+                items = [Item(title: title, subtitle: "\(appCommand) 后面跟 app 名", action: {})]
             }
             reload(); return
         }
@@ -1794,7 +2039,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                                                    "h3": ("左三分之一", "left3"), "l3": ("右三分之一", "right3"),
                                                    "c3": ("中三分之一", "center3"), "c": ("居中一半", "center"), "f": ("全屏", "full")]
             if let (name, side) = map[dir] {
-                items = [Item(title: "窗口\(name)", subtitle: "/m \(dir)") { [weak self] in self?.tileCurrent(side) }]
+                let target = previousApp?.localizedName ?? "No active app"
+                let detail = AXIsProcessTrusted() ? "/m \(dir) · \(target)" : "Spark needs Accessibility access"
+                items = [Item(title: "窗口\(name)", subtitle: detail) { [weak self] in self?.tileCurrent(side) }]
             } else {
                 items = map.sorted { $0.key < $1.key }.map { key, val in
                     Item(title: "/m \(key) 窗口\(val.0)", subtitle: "Vim 方向") { [weak self] in self?.tileCurrent(val.1) }
@@ -2061,7 +2308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                         self.chromeTabsCacheAt = Date()
                         self.chromeTabsLoading = false
                         let command = self.field.stringValue.lowercased().split(separator: " ").first
-                        if command == "bt" || command == "/bt" {
+                        if (command == "bt" && Self.hasCommandSpace(self.field.stringValue)) || command == "/bt" {
                             self.update(query: self.field.stringValue)
                         }
                     }
@@ -2099,7 +2346,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             ("gh", "GitHub 搜索", "https://github.com/search?q="),
             ("gg", "Google 搜索", "https://www.google.com/search?q="),
         ]
-        for (prefix, name, base) in quicklinks where q.lowercased().hasPrefix(prefix + " ") {
+        for (prefix, name, base) in quicklinks {
+            if q.lowercased() == prefix {
+                items = [Item(title: name, subtitle: "请输入搜索关键词", action: {})]
+                reload()
+                return
+            }
+            guard q.lowercased().hasPrefix(prefix + " ") else { continue }
             let kw = String(q.dropFirst(prefix.count + 1))
             if !kw.isEmpty {
                 let encoded = kw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? kw
@@ -2124,7 +2377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 }
             }
             if items.isEmpty {
-                items = [Item(title: "剪贴板历史是空的", subtitle: "复制点东西再来（Launcher 重启后历史清空）", action: {})]
+                items = [Item(title: "剪贴板历史是空的", subtitle: "复制点东西再来（Spark 重启后历史清空）", action: {})]
             }
             table.reloadData()
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -2158,6 +2411,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
 
+        if q.lowercased() == "tr" {
+            items = [Item(title: "中英互译", subtitle: "请输入要翻译的文字", action: {})]
+            reload()
+            return
+        }
         if q.lowercased().hasPrefix("tr ") {
             let text = String(q.dropFirst(3)).trimmingCharacters(in: .whitespaces)
             if let cached = translateCache[text] {
@@ -2181,10 +2439,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
 
-        showAppResults(q)
+        showAppResults(raw)
     }
 
-    private func showAppResults(_ q: String, preserving selected: Item? = nil) {
+    private func showAppResults(_ raw: String, preserving selected: Item? = nil) {
+        let q = raw.trimmingCharacters(in: .whitespaces)
         var result: [Item] = []
         if let url = detectURL(q) {
             result.append(Item(title: "打开 \(url.absoluteString)", subtitle: "回车用默认浏览器打开") {
@@ -2227,8 +2486,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let counts = usageCounts
         let ranked: [SearchApp]
         if lower.isEmpty {
-            let runningPaths = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
-            // apps is already alphabetical. Stable sorting preserves that order for ties.
             ranked = apps.map { app in
                 (app, (counts[app.path] ?? 0) + (runningPaths.contains(app.path) ? 1000 : 0))
             }.sorted { $0.1 > $1.1 }.map { $0.0 }
@@ -2238,6 +2495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             ranked = apps.compactMap { app -> (app: SearchApp, score: SearchApp.Score)? in
                 guard var score = app.score(lower, letters: letters) else { return nil }
                 if app.path == preferred { score.tier = .remembered }
+                // Prefer the running copy on exact ties, above the capped usage bonus.
+                if score.tier == .exact && runningPaths.contains(app.path) { score.quality += 21 }
                 score.quality += min(counts[app.path] ?? 0, 20)
                 return (app, score)
             }.sorted { $0.score > $1.score }.map { $0.app }
@@ -2252,10 +2511,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         for app in matched {
             result.append(Item(title: app.name + (moveSide != nil ? " + 移动窗口" : ""), subtitle: app.path, opensApp: true) { [weak self] in
                 self?.recordUse(app.path, query: lower)
-                if let running = NSWorkspace.shared.runningApplications.first(where: {
-                    $0.bundleURL?.path == app.path
-                    || ($0.localizedName ?? "").lowercased() == app.name.lowercased()
-                }) {
+                if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.path == app.path }) {
                     running.unhide()
                     running.activate(options: [.activateAllWindows])
                     let axApp = AXUIElementCreateApplication(running.processIdentifier)
@@ -2272,7 +2528,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 if let side = moveSide { self?.tileApp(path: app.path, side: side) }
             })
         }
-        if !lower.isEmpty {
+        if !lower.isEmpty && Self.hasCommandSpace(raw) {
             for cmd in systemCommands {
                 if fuzzyScore(query: lower, target: cmd.keywords) != nil {
                     result.append(Item(title: cmd.title, subtitle: cmd.subtitle, action: cmd.action))
@@ -2283,7 +2539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             result = [Item(title: "没找到", subtitle: "试试 tr + 文字翻译，或输入算式", action: {})]
         }
         items = result
-        displayedAppQuery = q
+        displayedAppQuery = raw
         table.reloadData()
         let row = selected.flatMap { previous in
             items.firstIndex { $0.title == previous.title && $0.subtitle == previous.subtitle }
@@ -2377,7 +2633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     func setWindow(_ w: AXUIElement, frame: NSRect, screen: NSScreen) {
         // AX coords top-left origin
-        var pos = CGPoint(x: frame.minX, y: screen.frame.height - frame.maxY)
+        var pos = WindowTiling.flip(frame, primaryTop: NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY).origin
         var size = CGSize(width: frame.width, height: frame.height)
         if let pv = AXValueCreate(.cgPoint, &pos) {
             AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
@@ -2440,34 +2696,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         setWindow(w, frame: frame, screen: target)
     }
     func tileApp(path: String, side: String) {
-        let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
         // Wait for the app's window (up to ~5s), locked to this app only.
         var attempts = 0
         func tryTile() {
             attempts += 1
-            if let running = NSWorkspace.shared.runningApplications.first(where: {
-                ($0.localizedName ?? "").lowercased() == name.lowercased()
-            }) {
+            if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.path == path }) {
                 let axApp = AXUIElementCreateApplication(running.processIdentifier)
                 var value: CFTypeRef?
                 if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
                    let windows = value as? [AXUIElement], let w = windows.first,
                    let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
-                    let area = screen.visibleFrame
-                    let frame: NSRect
-                    switch side {
-                    case "left": frame = NSRect(x: area.minX, y: area.minY, width: area.width/2, height: area.height)
-                    case "right": frame = NSRect(x: area.midX, y: area.minY, width: area.width/2, height: area.height)
-                    case "top": frame = NSRect(x: area.minX, y: area.midY, width: area.width, height: area.height/2)
-                    case "bottom": frame = NSRect(x: area.minX, y: area.minY, width: area.width, height: area.height/2)
-                    case "left3": frame = NSRect(x: area.minX, y: area.minY, width: area.width/3, height: area.height)
-                    case "right3": frame = NSRect(x: area.minX + area.width*2/3, y: area.minY, width: area.width/3, height: area.height)
-                    case "center3": frame = NSRect(x: area.minX + area.width/3, y: area.minY, width: area.width/3, height: area.height)
-                    case "center": frame = NSRect(x: area.minX + area.width/4, y: area.minY, width: area.width/2, height: area.height)
-                    default: frame = area
-                    }
+                    let frame = WindowTiling.frame(side, in: screen.visibleFrame)
+                    let top = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
                     running.activate()
-                    setWindow(w, frame: frame, screen: screen)
+                    _ = WindowTiling.place(w, at: WindowTiling.flip(frame, primaryTop: top), side: side)
                     return
                 }
             }
@@ -2476,25 +2718,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         tryTile()
     }
     func tileCurrent(_ side: String) {
-        guard let screen = NSScreen.main, let prev = previousApp else { return }
-        let area = screen.visibleFrame
-        let axApp = AXUIElementCreateApplication(prev.processIdentifier)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &value) == .success,
-              let w = value as! AXUIElement? else { return }
-        let frame: NSRect
-        switch side {
-        case "left": frame = NSRect(x: area.minX, y: area.minY, width: area.width/2, height: area.height)
-        case "right": frame = NSRect(x: area.midX, y: area.minY, width: area.width/2, height: area.height)
-        case "top": frame = NSRect(x: area.minX, y: area.midY, width: area.width, height: area.height/2)
-        case "bottom": frame = NSRect(x: area.minX, y: area.minY, width: area.width, height: area.height/2)
-        case "left3": frame = NSRect(x: area.minX, y: area.minY, width: area.width/3, height: area.height)
-        case "right3": frame = NSRect(x: area.minX + area.width*2/3, y: area.minY, width: area.width/3, height: area.height)
-        case "center3": frame = NSRect(x: area.minX + area.width/3, y: area.minY, width: area.width/3, height: area.height)
-        case "center": frame = NSRect(x: area.minX + area.width/4, y: area.minY, width: area.width/2, height: area.height)
-        default: frame = area
+        let target = previousApp
+        let current = panelGeneration
+        let fallbackScreen = panel.screen ?? NSScreen.main
+        hidePanel()
+        guard AXIsProcessTrusted() else {
+            showTileError("Allow Spark in Privacy & Security → Accessibility.")
+            return
         }
-        setWindow(w, frame: frame, screen: screen)
+        guard let target, !target.isTerminated, target.processIdentifier != getpid() else {
+            showTileError("Select a window before opening Spark.")
+            return
+        }
+        let app = AXUIElementCreateApplication(target.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.3)
+
+        // Some apps publish AXFocusedWindow only after they regain focus.
+        // Retry against this PID only, never the next app the user clicks.
+        func apply(_ attempts: Int) {
+            guard current == panelGeneration, !panel.isVisible, !target.isTerminated else { return }
+            // Activation can be declined. On the final attempt still check the
+            // original application's own windows, never the new frontmost app.
+            guard target.isActive || attempts == 0, let window = WindowTiling.target(app) else {
+                if attempts > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { apply(attempts - 1) }
+                } else {
+                    showTileError("No active window found for \(target.localizedName ?? "this app").")
+                }
+                return
+            }
+            guard !WindowTiling.isFullScreen(window) else {
+                showTileError("Exit full screen before tiling this window.")
+                return
+            }
+            let screens = NSScreen.screens
+            guard let primary = screens.first else { return }
+            let top = primary.frame.maxY
+            let index = WindowTiling.bounds(window).flatMap {
+                WindowTiling.screenIndex(for: WindowTiling.flip($0, primaryTop: top), screens: screens.map(\.frame))
+            }
+            let screen = index.map { screens[$0] } ?? fallbackScreen ?? primary
+            let frame = WindowTiling.frame(side, in: screen.visibleFrame)
+            if !WindowTiling.place(window, at: WindowTiling.flip(frame, primaryTop: top), side: side) {
+                showTileError("This window could not be moved or resized.")
+            }
+        }
+        DispatchQueue.main.async { apply(4) }
+    }
+
+    private func showTileError(_ message: String) {
+        guard let area = NSScreen.main?.visibleFrame else { return }
+        let label = NSTextField(labelWithString: message)
+        label.sizeToFit()
+        let width = label.frame.width + 36
+        let notice = NSPanel(contentRect: NSRect(x: area.midX - width/2, y: area.minY + 64,
+                                                 width: width, height: 44),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        notice.level = .statusBar
+        notice.hidesOnDeactivate = false
+        notice.ignoresMouseEvents = true
+        notice.backgroundColor = SparkTheme.colors.background
+        label.textColor = SparkTheme.colors.text
+        label.setFrameOrigin(NSPoint(x: 18, y: (44 - label.frame.height)/2))
+        notice.contentView?.addSubview(label)
+        notice.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { notice.orderOut(nil) }
     }
 
     struct LayoutSlot: Decodable { let app: String; let x: Double; let y: Double; let w: Double; let h: Double; let screen: Int? }
@@ -2670,11 +2958,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: height),
                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
         win.title = "Edit URL Query"
-        win.backgroundColor = NSColor(red: 0.157, green: 0.157, blue: 0.157, alpha: 1)
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 620, height: height))
         let base = NSTextField(labelWithString: "\(comps.scheme ?? "https")://\(comps.host ?? "")\(comps.path)")
         base.frame = NSRect(x: 20, y: height - 38, width: 580, height: 22)
-        base.textColor = NSColor(red: 0.925, green: 0.859, blue: 0.698, alpha: 1)
         base.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .medium)
         content.addSubview(base)
         urlParamFields = []
@@ -2682,7 +2968,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let y = height - 72 - CGFloat(i) * rowH
             let label = NSTextField(labelWithString: param.name)
             label.frame = NSRect(x: 20, y: y, width: 170, height: 24)
-            label.textColor = NSColor(red: 0.659, green: 0.596, blue: 0.518, alpha: 1)
             label.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
             label.alignment = .right
             content.addSubview(label)
@@ -2700,6 +2985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         copyBtn.frame = NSRect(x: 390, y: 16, width: 100, height: 30)
         content.addSubview(copyBtn)
         win.contentView = content
+        applyEditorColors(to: win)
         urlEditor = win
         win.center()
         NSApp.activate(ignoringOtherApps: true)
@@ -2794,14 +3080,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let inPreview = panel.firstResponder === previewView
         previewScroll?.wantsLayer = true
         previewScroll?.layer?.borderWidth = inPreview ? 2 : 0
-        previewScroll?.layer?.borderColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1).cgColor
+        previewScroll?.layer?.borderColor = SparkTheme.colors.accent.cgColor
         field.layer?.borderWidth = inPreview ? 0 : 2
-        field.layer?.borderColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 0.6).cgColor
+        field.layer?.borderColor = SparkTheme.colors.accent.withAlphaComponent(0.6).cgColor
     }
 
     func refreshPreview() {
-        guard !board.visible else { return }
+        guard !board.visible, !board.live.visible else { return }
         let row = table.selectedRow
+        if sessionFilter != nil, items.contains(where: { $0.session != nil }) {
+            previewScroll.isHidden = true
+            board.sidebar.mountList(in: panel, field: field, list: listScroll)
+            let key = items.indices.contains(row) ? items[row].session : nil
+            let plugin = sessionResults?.first { $0.plugin.key == key?.provider }?.plugin
+            board.previewSelection(key, plugin: plugin)
+            return
+        }
+        if board.sidebar.inList { board.sidebar.unmount() }
         let text = (row >= 0 && row < items.count) ? items[row].preview : ""
         let show = !text.isEmpty
         previewScroll?.isHidden = !show
@@ -2816,12 +3111,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if board.live.visible, notification.object as? NSTableView === table {
+            let row = table.selectedRow
+            board.highlightCandidate(items.indices.contains(row) ? items[row].session : nil)
+        }
         refreshPreview()
+        chatReader.changed()
         let rows = table.rows(in: table.visibleRect)
         if rows.length > 0 {
             table.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<(rows.location + rows.length)),
                              columnIndexes: IndexSet(integer: 0))
         }
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        SparkResultRow()
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -2832,19 +3136,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             cell?.identifier = id
             let title = NSTextField(labelWithString: "")
             title.font = NSFont.monospacedSystemFont(ofSize: 16, weight: .regular)
-            title.textColor = NSColor(red: 0.922, green: 0.859, blue: 0.698, alpha: 1)
             title.frame = NSRect(x: 8, y: 20, width: 590, height: 22)
             title.tag = 1
             let sub = NSTextField(labelWithString: "")
             sub.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-            sub.textColor = NSColor(red: 0.659, green: 0.600, blue: 0.518, alpha: 1) // #a89984
             sub.frame = NSRect(x: 8, y: 2, width: 590, height: 16)
             sub.tag = 2
             cell?.addSubview(title)
             cell?.addSubview(sub)
         }
-        (cell?.viewWithTag(1) as? NSTextField)?.stringValue = items[row].title
+        let item = items[row]
+        let tag = item.projectTag ?? item.projectAction.map { board.projects.tag($0.project) }
+        let title = cell?.viewWithTag(1) as? NSTextField
+        title?.textColor = SparkTheme.colors.text
+        title?.setSessionLabel(item.title, project: tag)
         let sub = cell?.viewWithTag(2) as? NSTextField
+        sub?.textColor = SparkTheme.colors.muted
         sub?.stringValue = items[row].subtitle
         let instruction = items[row].subtitle.contains("回车") || items[row].subtitle.contains("Cmd+") || items[row].subtitle.contains("Control+")
         sub?.isHidden = instruction && row != tableView.selectedRow
@@ -2853,7 +3160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 }
 
 @main
-enum LauncherMain {
+enum SparkMain {
     static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
