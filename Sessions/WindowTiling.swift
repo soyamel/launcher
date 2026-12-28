@@ -80,13 +80,21 @@ enum WindowTiling {
         guard let sizeValue = AXValueCreate(.cgSize, &size) else { return false }
         let resized = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
         var origin = target.origin
-        if let actual = bounds(window) {
-            // Keep the outside edge flush when an app enforces a minimum width.
-            if side == "right" || side == "right3" { origin.x = target.maxX - actual.width }
-            if side == "bottom" { origin.y = target.maxY - actual.height }
+        let actual = bounds(window)
+        if let actual {
+            // Only oversized windows need an offset to keep the outside edge flush.
+            if side == "right" || side == "right3" { origin.x = target.maxX - max(actual.width, target.width) }
+            if side == "bottom" { origin.y = target.maxY - max(actual.height, target.height) }
         }
         guard let pos = AXValueCreate(.cgPoint, &origin) else { return false }
         let moved = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, pos)
-        return moved == .success && resized == .success
+        guard moved == .success, resized == .success else { return false }
+
+        // AppKit can cap the first resize at the space below or to the right
+        // of the old origin. Once positioned, the full tile fits.
+        if let actual, actual.height < target.height || actual.width < target.width {
+            return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue) == .success
+        }
+        return true
     }
 }
