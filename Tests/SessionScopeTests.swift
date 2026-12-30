@@ -52,6 +52,15 @@ struct ScopeTests {
         }
         func keys() -> [String] { delegate.items.compactMap { $0.session?.provider } }
         enter("sc ")
+        precondition(delegate.loadingSessions)
+        let previous = delegate.sessionLoadID
+        delegate.activateSelected()
+        enter("gg keep")
+        precondition(!delegate.openWhenLoaded && !delegate.loadingSessions && delegate.sessionLoadID != previous)
+        try await Task.sleep(nanoseconds: 400_000_000)
+        precondition(delegate.items[0].title == "Google 搜索：keep" && !delegate.board.reader.visible)
+        print("PASS: leaving sc invalidates a pending load and Return")
+        enter("sc ")
         try await waitForResults()
         precondition(keys() == [codex.key])
         let number = delegate.board.numbers[SessionID(provider: codex.key, id: id)]
@@ -99,7 +108,12 @@ struct ScopeTests {
         delegate.performSession(.reply)
         delegate.board.reader.setDraft("阅读器\n继续")
         delegate.performSession(.send)
+        delegate.performSession(.send)
         try await waitForReply("阅读器\n继续")
+        let sent = try String(contentsOf: folder.appendingPathComponent("local/sent"), encoding: .utf8)
+        let submissions = try sent.split(separator: "\n").map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) }
+        precondition(submissions.filter { $0 == [id, "阅读器\n继续"] }.count == 1)
+        print("PASS: duplicate send at the reader submits a single local message")
         precondition(delegate.board.reader.draft.isEmpty)
         delegate.board.reader.read()
         delegate.performSession(.back)

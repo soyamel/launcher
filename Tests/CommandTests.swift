@@ -6,7 +6,13 @@ private final class LocalAI: URLProtocol {
     override func startLoading() {
         precondition(request.url == AppDelegate.geminiURL && request.httpMethod == "POST")
         precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture")
-        let data = Data(#"{"choices":[{"message":{"content":"test answer"}}]}"#.utf8)
+        DispatchQueue.main.async {
+            if Probe.holdReplies { Probe.pending.append(self) }
+            else { self.respond("test answer") }
+        }
+    }
+    func respond(_ answer: String) {
+        let data = try! JSONSerialization.data(withJSONObject: ["choices":[["message":["content":answer]]]])
         client?.urlProtocol(self, didReceive: URLResponse(), cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
@@ -14,6 +20,12 @@ private final class LocalAI: URLProtocol {
 }
 
 private enum Probe {
+    static var holdReplies = false
+    static var pending = [LocalAI]()
+    static var duringSearch: (() -> Void)?
+    static func tabScript(_ source: String) -> NSAppleScript? {
+        NSAppleScript(source: "return \"1\\t1\\tLocal Tab\\thttps://example.org/\"")
+    }
     static var action = ""
     static let clipboard = NSPasteboard.withUniqueName()
     static var copied: String? { clipboard.string(forType: .string) }
@@ -161,6 +173,10 @@ extension AppDelegate {
         precondition(enter("port 1234").subtitle == "空闲")
         run("port 4321", "")
         run("/port 4321 kill", "stop 987654")
+        enter("port 4321 kill")
+        try Data().write(to: URL(fileURLWithPath: CommandLine.arguments[1] + "/lsof.changed"))
+        activateSelected()
+        precondition(Probe.action.isEmpty, "Listener changed before Return")
         run("muse hello", "hello")
         print("PASS: all 14 system commands, /m, shortcuts, geometry, lo, po, mp, coffee, port, muse")
     }
@@ -298,6 +314,106 @@ extension AppDelegate {
         print("PASS: config fallback, AI generation, stale results, history, copy, six settings tabs")
     }
 
+    private func checkLateResults() {
+        var failures = [String]()
+        func check(_ ok: Bool, _ name: String) {
+            print(ok ? "PASS: " + name : "FAILED: " + name)
+            if !ok { failures.append(name) }
+        }
+        func drain() { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15)) }
+        drain()
+        check(configWindow?.isVisible == false, "dismissed settings stay closed")
+        configWindow?.orderOut(nil)
+        Probe.holdReplies = true
+        copyToClipboard("first")
+        explainSelection()
+        waitUntil { Probe.pending.count == 1 }
+        copyToClipboard("second")
+        explainSelection()
+        waitUntil { Probe.pending.count == 2 }
+        Probe.pending.removeLast().respond("second answer")
+        waitUntil { self.explainTextView?.string == "second answer" }
+        Probe.pending.removeLast().respond("first answer")
+        drain()
+        check(explainTextView?.string == "second answer", "late explanation cannot replace the latest text")
+        explainWindow?.orderOut(nil)
+        explainSelection()
+        enter("gg keep")
+        drain(); drain()
+        check(Probe.pending.isEmpty && explainWindow?.isVisible == false, "superseded selection capture cannot reopen a window")
+        captureSelectionAsSnippet()
+        enter("gg keep")
+        drain(); drain()
+        check(snippetEditor?.isVisible == false && !snippetMode, "cancelled capture cannot replace a draft")
+
+        enter("ai one")
+        activateSelected()
+        activateSelected()
+        waitUntil { !Probe.pending.isEmpty }
+        drain()
+        check(Probe.pending.count == 1, "double Return sends one AI request")
+        enter("ai two")
+        activateSelected()
+        waitUntil { Probe.pending.count == 2 }
+        Probe.pending.removeLast().respond("new")
+        waitUntil { self.items.first?.preview == "new" }
+        Probe.pending.removeLast().respond("old")
+        waitUntil { self.loadAIHistory().count == 2 }
+        check(items.first?.preview == "new", "late AI reply saved without replacing newer answer")
+        enter("ai extra")
+        activateSelected()
+        waitUntil { Probe.pending.count == 1 }
+        enter("ai ")
+        moveSelection(1)
+        Probe.pending.removeLast().respond("extra")
+        waitUntil { self.loadAIHistory().count == 3 }
+        deleteSelectedAIEntry()
+        check(loadAIHistory().map(\.prompt) == ["extra", "one"], "delete the displayed history entry after a background insert")
+        Probe.holdReplies = false
+
+        enter("j duplicate")
+        activateSelected()
+        activateSelected()
+        check(loadJNotes().filter { $0.text == "duplicate" }.count == 1, "one save per result activation")
+        enter("j duplicate")
+        activateSelected()
+        check(loadJNotes().filter { $0.text == "duplicate" }.count == 2, "intentional identical save remains available")
+        enter("j stale")
+        Probe.duringSearch = { [weak self] in
+            self?.activateSelected()
+            self?.enter("gg keep")
+        }
+        enter("rf test")
+        Probe.duringSearch = nil
+        check(items.first?.title == "Google 搜索：keep", "nested input during recent files search")
+        check(!loadJNotes().contains { $0.text == "stale" }, "Return during file loading cannot execute a previous command")
+        chromeTabsCacheAt = nil
+        enter("bt test")
+        enter("gg keep")
+        waitUntil { !self.chromeTabsLoading }
+        check(items.first?.title == "Google 搜索：keep", "Chrome completion after leaving bt")
+        enter(";;")
+        enter("gg keep")
+        drain()
+        check(field.stringValue == "gg keep" && snippetEditor?.isVisible == false, "old snippet shortcut cannot take focus")
+        snippetEditor?.orderOut(nil)
+        enter("/help cfg tr")
+        activateSelected()
+        enter("gg keep")
+        drain()
+        check(field.stringValue == "gg keep" && items.first?.title == "Google 搜索：keep", "superseded help action")
+        armPasteQueue(["a","b"])
+        schedulePasteAdvance()
+        armPasteQueue(["c","d"])
+        drain(); drain()
+        check(Probe.copied == "c", "old paste callback cannot advance a new queue")
+        schedulePasteAdvance()
+        copyToClipboard("manual")
+        drain(); drain()
+        check(Probe.copied == "manual", "delayed paste cannot replace a fresh copy")
+        precondition(failures.isEmpty, failures.joined(separator: ", "))
+    }
+
     private func waitUntil(_ condition: () -> Bool) {
         let deadline = Date(timeIntervalSinceNow: 5)
         while !condition() && Date() < deadline {
@@ -342,6 +458,7 @@ extension AppDelegate {
         plugins = []
         print("PASS: wx, 微信, tm, filtering and logout route with local fixtures")
         try checkAI()
+        checkLateResults()
         // Opening Layouts refreshes the app index. Use a deterministic match for bare gg.
         apps = [SearchApp(name: "GG Demo", path: "/fixture.app", aliases: [], bundleID: "local.demo")]
         let queries = ["ai ", "/ai new", "gg c++", "/ggi 🚀", "12+", "1/0", "11*2",

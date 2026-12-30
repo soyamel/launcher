@@ -148,6 +148,8 @@ extension AppDelegate {
         reload()
         translateTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // A cancelled task may finish after its replacement has started.
+            defer { if !Task.isCancelled { self.translateTask = nil } }
             do {
                 if delay { try await Task.sleep(nanoseconds: 250_000_000) }
                 try Task.checkCancellation()

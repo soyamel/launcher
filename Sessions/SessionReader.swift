@@ -42,7 +42,7 @@ final class SessionReplyView: NSTextView {
         setSelectedRange(NSRange(location: value.utf16.count, length: 0))
     }
 
-    private let draftUndo = UndoManager()
+    private lazy var draftUndo = UndoManager()
     override var undoManager: UndoManager? { draftUndo }
     var focusChanged: ((Bool) -> Void)?
     override func becomeFirstResponder() -> Bool {

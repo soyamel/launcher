@@ -244,7 +244,12 @@ final class LayoutEditor: NSView, NSTextFieldDelegate {
             let req = host.aiRequest(cfg, system: instructions, prompt: description)
             request = Task { [weak self] in
                 guard let self else { return }
-                defer { request = nil; updateControls(); focusInput() }
+                defer {
+                    request = nil
+                    updateControls()
+                    if window?.isKeyWindow == true, !isHiddenOrHasHiddenAncestor,
+                       self.host?.configTabs?.selectedTabViewItem?.view === self { focusInput() }
+                }
                 do {
                     let (data, response) = try await URLSession.shared.data(for: req)
                     try Task.checkCancellation()

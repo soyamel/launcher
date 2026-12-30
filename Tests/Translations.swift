@@ -52,6 +52,15 @@ enum TranslationChecks {
         host.update(query: "tr hello")
         await host.translateTask?.value
         precondition(host.items.first?.title == "Google zh-CN!" && host.translateCache["input"] == nil)
+        precondition(host.translateTask == nil)
+        for i in 0..<300 {
+            host.update(query: "tr pending \(i)")
+            host.update(query: "gg keep")
+        }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        precondition(host.translateTask == nil && host.items[0].title == "Google 搜索：keep")
+        precondition(host.translateCache.count == 1)
+        print("PASS: 300 cancelled translations, no stale results or retained task")
         cfg.translation.target = "ja"
         try host.saveConfig(cfg)
         host.update(query: "/tr hello")

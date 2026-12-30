@@ -351,6 +351,7 @@ final class SessionBoard {
         saveDraft()
         reader.dismiss(returningTo: nil)
         listRefresh?.cancel()
+        listRefresh = nil
         previewIndex = nil
         picking = nil
         guard view.superview != nil else { return }

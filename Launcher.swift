@@ -164,8 +164,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var listScroll: NSScrollView!
     var previewScroll: NSScrollView!
     var previewView: NSTextView!
+    private var queryGeneration: UInt64 = 0
+    private var gatheringFiles = false
+    private var selectionConsumed = false
     var items: [Item] = [] {
-        didSet { displayedAppQuery = nil }
+        didSet { displayedAppQuery = nil; selectionConsumed = false }
     }
     private var displayedAppQuery: String?
     private var scanningApps = false
@@ -239,6 +242,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var bookmarksMTime: Date?
     var flagsHandler: ((NSEvent) -> Void)?
 
+    private var monitors: [Any] = []
+    private var updateTimer: Timer?
+    private var clipboardTimer: Timer?
+
+    private func observeLocal(_ events: NSEvent.EventTypeMask, handler: @escaping (NSEvent) -> NSEvent?) {
+        if let token = NSEvent.addLocalMonitorForEvents(matching: events, handler: handler) { monitors.append(token) }
+    }
+
+    private func observeGlobal(_ events: NSEvent.EventTypeMask, handler: @escaping (NSEvent) -> Void) {
+        if let token = NSEvent.addGlobalMonitorForEvents(matching: events, handler: handler) { monitors.append(token) }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        for token in monitors { NSEvent.removeMonitor(token) }
+        monitors.removeAll()
+        updateTimer?.invalidate()
+        clipboardTimer?.invalidate()
+        if let eventTap { CFMachPortInvalidate(eventTap) }
+        for hotKey in [hotKeyRef, snippetHotKeyRef, captureHotKeyRef, explainHotKeyRef].compactMap({ $0 }) {
+            UnregisterEventHotKey(hotKey)
+        }
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        translateTask?.cancel()
+        board.hide()
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.accessory)
         // Edit menu so Cmd+A/C/V/X work in the search field
@@ -255,7 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let mainMenu = NSMenu()
         mainMenu.addItem(editItem)
         NSApp.mainMenu = mainMenu
-        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        observeGlobal(.keyDown) { [weak self] event in
             guard let self, self.configWindow?.isVisible == true,
                   event.modifierFlags.contains(.command),
                   [30, 33].contains(event.keyCode)
@@ -282,7 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         startAutoUpdateWatcher()
         buildPanel()
         registerHotKey()
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        observeLocal(.keyDown) { [weak self] event in
             guard let self else { return event }
             if self.configWindow?.isVisible == true,
                event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control),
@@ -343,16 +372,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 self.restorePreviousApp()
                 return nil
             }
+            if event.isARepeat, event.keyCode == 51, event.modifierFlags.contains([.command, .shift]),
+               event.window === self.panel { return nil }
             if event.modifierFlags.contains([.command, .shift]) && event.keyCode == 51,
                self.panel.isKeyWindow, self.displayedAppQuery == nil, !self.snippetMode,
                self.lastQuery == "ai" || self.lastQuery == "/ai" {
-                let row = max(self.table.selectedRow, 0)
-                var hist = self.loadAIHistory()
-                if row < hist.count {
-                    hist.remove(at: row)
-                    self.saveAIHistory(hist)
-                    self.update(query: self.field.stringValue)
-                }
+                self.deleteSelectedAIEntry()
                 return nil
             }
             guard self.snippetMode else { return event }
@@ -543,7 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         previewScroll.isHidden = true
         panel.contentView?.addSubview(previewScroll)
         applyPanelColors()
-        NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self] event in
+        observeLocal([.mouseMoved, .leftMouseDown]) { [weak self] event in
             guard let self, event.window === self.panel, self.board.sidebar.superview != nil else { return event }
             if event.type == .leftMouseDown { self.board.sidebar.cancelHover(); return event }
             guard self.projectPrompt == nil, !self.board.reader.visible, !self.board.editing,
@@ -564,9 +589,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             }
             return event
         }
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        observeLocal(.keyDown) { [weak self] event in
             guard let self, self.panel.isVisible else { return event }
             self.cancelCommandTap()
+            if event.window === self.panel, event.isARepeat, [36, 76].contains(event.keyCode),
+               self.field.currentEditor() === self.panel.firstResponder { return nil }
             if let terminal = self.terminal, !terminal.isHidden, event.window === self.panel {
                 let consumed = terminal.handle(event) {
                     terminal.removeFromSuperview()
@@ -615,7 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         // Ask for Accessibility permission if not granted yet
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
-        NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handler)
+        observeGlobal(.flagsChanged, handler: handler)
         // CGEventTap as a second, lower-level path for flagsChanged
         let tapCallback: CGEventTapCallBack = { _, _, event, userData in
             let me = Unmanaged<AppDelegate>.fromOpaque(userData!).takeUnretainedValue()
@@ -660,13 +687,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let hid4 = EventHotKeyID(signature: OSType(0x4C4E4348), id: 4)
         RegisterEventHotKey(UInt32(kVK_ANSI_E), UInt32(controlKey | shiftKey), hid4,
                             GetApplicationEventTarget(), 0, &explainHotKeyRef)
-        NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
+        observeLocal(.flagsChanged) { event in
             handler(event)
             return event
         }
         // Any real key press between taps cancels the double-tap
         // (e.g. two quick Cmd+V must not summon the panel).
-        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
+        observeGlobal(.keyDown) { [weak self] _ in
             self?.cancelCommandTap()
         }
     }
@@ -683,7 +710,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     func startAutoUpdateWatcher() {
         let src = NSHomeDirectory() + "/Desktop/repo/launcher/Launcher.swift"
         lastSourceMTime = (try? FileManager.default.attributesOfItem(atPath: src))?[.modificationDate] as? Date
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        updateTimer?.invalidate()
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             // Leave a newer mtime pending while the current build finishes.
             guard let self, self.autoUpdate?.isRunning != true else { return }
             let mtime = (try? FileManager.default.attributesOfItem(atPath: src))?[.modificationDate] as? Date
@@ -693,6 +721,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/bash")
             p.arguments = [script]
+            p.terminationHandler = { [weak self] finished in
+                DispatchQueue.main.async {
+                    if self?.autoUpdate === finished { self?.autoUpdate = nil }
+                }
+            }
             p.environment = ProcessInfo.processInfo.environment.merging(["LAUNCHER_AUTO_UPDATE": "1"]) { $1 }
             do {
                 try p.run()
@@ -834,6 +867,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     var configThemePicker: ThemePicker?
     var configWindow: NSWindow?
+    private var configPresentation = UUID()
     var configKeyField: NSTextField?
     var configModelField: NSTextField?
     var configPromptView: NSTextView?
@@ -1020,15 +1054,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if let picker = configThemePicker, picker.window != nil {
             configWindow?.makeFirstResponder(picker)
         }
+        let presentation = UUID()
+        configPresentation = presentation
+        let generation = panelGeneration
+        let selectedTab = configTabs?.selectedTabViewItem
+        let responder = configWindow?.firstResponder
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.configPresentation == presentation, self.panelGeneration == generation,
+                  self.configWindow?.isVisible == true, self.configTabs?.selectedTabViewItem === selectedTab,
+                  self.configWindow?.firstResponder === responder else { return }
             NSApp.activate(ignoringOtherApps: true)
-            self?.configWindow?.makeKeyAndOrderFront(nil)
-            if self?.layoutEditor?.window != nil {
-                self?.layoutEditor?.focusInput()
-            } else if let picker = self?.configThemePicker, picker.window != nil {
-                self?.configWindow?.makeFirstResponder(picker)
+            self.configWindow?.makeKeyAndOrderFront(nil)
+            if self.layoutEditor?.window != nil {
+                self.layoutEditor?.focusInput()
+            } else if let picker = self.configThemePicker, picker.window != nil {
+                self.configWindow?.makeFirstResponder(picker)
             } else {
-                self?.configWindow?.makeFirstResponder(self?.configTabs)
+                self.configWindow?.makeFirstResponder(self.configTabs)
             }
         }
     }
@@ -1047,7 +1089,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var aiPrompt = ""
     private var aiRequestID = UUID()
     private var aiHistoryEpoch = UUID()
-    struct AIEntry: Codable { var prompt: String; var result: String; var at: Double }
+    struct AIEntry: Codable, Equatable { var prompt: String; var result: String; var at: Double }
+    private var displayedHistory: [AIEntry] = []
+    private func deleteSelectedAIEntry() {
+        // A background completion may have prepended a row since the list was shown.
+        let row = table.selectedRow
+        guard displayedHistory.indices.contains(row) else { return }
+        var history = loadAIHistory()
+        if let index = history.firstIndex(of: displayedHistory[row]) {
+            history.remove(at: index)
+            saveAIHistory(history)
+        }
+        update(query: field.stringValue)
+    }
     func aiHistoryPath() -> String { dataPath("ai-history.json") }
     func loadAIHistory() -> [AIEntry] {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: aiHistoryPath())),
@@ -1291,7 +1345,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     var explainWindow: NSWindow?
     var explainTextView: NSTextView?
+    private var explanationID = UUID()
+    private var selectionCaptureID = UUID()
     func explainSelection() {
+        let requestID = UUID()
+        explanationID = requestID
+        selectionCaptureID = requestID
+        let generation = queryGeneration
         let src = CGEventSource(stateID: .combinedSessionState)
         for down in [true, false] {
             if let e = CGEvent(keyboardEventSource: src, virtualKey: 8, keyDown: down) {
@@ -1300,7 +1360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self else { return }
+            guard let self, self.selectionCaptureID == requestID, self.queryGeneration == generation else { return }
             let text = NSPasteboard.general.string(forType: .string) ?? ""
             if self.explainWindow == nil {
                 let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 340),
@@ -1341,12 +1401,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                    let choices = obj["choices"] as? [[String: Any]],
                    let msg = choices.first?["message"] as? [String: Any],
                    let content = msg["content"] as? String { out = content }
-                DispatchQueue.main.async { self?.explainTextView?.string = out }
+                DispatchQueue.main.async {
+                    guard let self, self.explanationID == requestID else { return }
+                    self.explainTextView?.string = out
+                }
             }.resume()
         }
     }
     func captureSelectionAsSnippet() {
         // Copy current selection via synthetic Cmd+C, then open editor prefilled.
+        let capture = UUID()
+        selectionCaptureID = capture
+        let generation = queryGeneration
         let src = CGEventSource(stateID: .combinedSessionState)
         for down in [true, false] {
             if let e = CGEvent(keyboardEventSource: src, virtualKey: 8, keyDown: down) { // C
@@ -1355,7 +1421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self else { return }
+            guard let self, self.selectionCaptureID == capture, self.queryGeneration == generation else { return }
             let text = NSPasteboard.general.string(forType: .string) ?? ""
             self.snippetMode = true
             self.openSnippetEditor(index: nil)
@@ -1413,6 +1479,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func hidePanel(restoreFocus: Bool = true, keepPreviousApp: Bool = false) {
+        queryGeneration &+= 1
+        endSessionQuery()
         projectPrompt?.dismiss()
         projectPrompt = nil
         chatReader.reset()
@@ -1469,6 +1537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     func showPanel() {
         panelGeneration += 1
+        endSessionQuery()
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousApp = front
@@ -1575,6 +1644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     @objc func activateSelected() {
+        guard !gatheringFiles, !selectionConsumed else { return }
         if !snippetMode && TerminalCommand(field.stringValue) != nil { return }
         if sessionFilter != nil && loadingSessions && !previewCommand {
             pendingSessionCommand = nil
@@ -1604,6 +1674,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         let keepOpen = items[row].keepsPanelOpen
         let opensApp = items[row].opensApp
+        // A closing action can receive both a table action and a queued Return.
+        // A fresh result list, even for the same input, is a new operation.
+        if !keepOpen && sessionFilter == nil { selectionConsumed = true }
         if board.sidebar.inList {
             board.sidebar.unmount()
             board.sidebar.resetCache()
@@ -1711,6 +1784,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var pendingSessionCommand: SessionCommand?
     var projectPrompt: SessionProjectPrompt?
 
+    private func endSessionQuery() {
+        if loadingSessions {
+            sessionLoadID = UUID()
+            loadingSessions = false
+        }
+        board.listRefresh?.cancel()
+        board.listRefresh = nil
+        pendingSessionCommand = nil
+        openWhenLoaded = false
+    }
+
     func agentStatusItems(includeSetup: Bool = true) -> [Item] {
         struct AgentStatus: Codable { var source: String; var state: String; var cwd: String; var at: Double; var link: String? }
         let path = dataPath("agent-status.json")
@@ -1780,6 +1864,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func update(query raw: String) {
+        queryGeneration &+= 1
+        let generation = queryGeneration
+        gatheringFiles = false
+        displayedHistory = []
         var q = raw.trimmingCharacters(in: .whitespaces)
         let commandMode = q.hasPrefix("/") || Self.hasCommandSpace(raw)
         if !snippetMode, let shortcut = Self.commandShortcuts.first(where: { $0.alias == q.lowercased() }) {
@@ -1803,6 +1891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         let scope = commandMode ? SessionScope.parse(lowerQ, plugins: plugins) : nil
         let sessionMode = scope != nil
+        if !sessionMode, sessionFilter != nil || loadingSessions { endSessionQuery() }
         if board.live.visible && (!sessionMode || (board.picking == nil && lowerQ == scope?.rawValue)) { board.stopLive() }
         if board.sidebar.inList && !sessionMode { board.sidebar.unmount() }
         if board.picking != nil && !sessionMode { board.hide() }
@@ -1812,6 +1901,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if board.live.visible { board.live.pendingMoves.removeAll() }
         lastQuery = q
         translateTask?.cancel()
+        translateTask = nil
 
         if snippetMode || q.hasPrefix(";") || !commandMode {
             chatReader.reset(clearInput: false)
@@ -1824,7 +1914,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             snippetMode = true
             snippetViaSemicolon = true
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.queryGeneration == generation else { return }
                 self.field.stringValue = ";"
                 self.hidePanel(restoreFocus: false, keepPreviousApp: true)
                 self.snippetMode = true
@@ -1950,9 +2040,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 return Item(title: cmd.0, subtitle: cmd.1 + hint) { [weak self] in
                     guard !cmd.2.isEmpty else { return }
                     DispatchQueue.main.async {
-                        self?.showPanel()
-                        self?.field.stringValue = cmd.2
-                        self?.update(query: cmd.2)
+                        guard let self, self.queryGeneration == generation else { return }
+                        self.showPanel()
+                        self.field.stringValue = cmd.2
+                        self.update(query: cmd.2)
                     }
                 }
             }
@@ -2073,6 +2164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         if q == "ai" || q == "/ai" {
             let hist = loadAIHistory()
+            displayedHistory = hist
             items = hist.map { e in
                 Item(title: e.prompt, subtitle: String(e.result.prefix(80)).replacingOccurrences(of: "\n", with: " "),
                      preview: e.result) { [weak self] in
@@ -2281,12 +2373,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             query.predicate = NSPredicate(format: "kMDItemLastUsedDate >= %@", Date(timeIntervalSinceNow: -14*24*3600) as NSDate)
             query.searchScopes = [NSMetadataQueryUserHomeScope]
             query.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
+            // The nested run loop can deliver another command or dismiss the panel.
+            gatheringFiles = true
+            defer {
+                query.stop()
+                if generation == queryGeneration { gatheringFiles = false }
+            }
             query.start()
             // Wait briefly for results (metadata query is async; poll runloop).
             let deadline = Date(timeIntervalSinceNow: 0.6)
-            while query.isGathering && Date() < deadline {
+            while generation == queryGeneration && query.isGathering && Date() < deadline {
                 RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
             }
+            guard generation == queryGeneration else { return }
             query.disableUpdates()
             var files: [(name: String, path: String)] = []
             for i in 0..<min(query.resultCount, 200) {
@@ -2300,7 +2399,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 files.append((name, path))
                 if files.count >= 50 { break }
             }
-            query.stop()
             let filtered = kw.isEmpty ? files : files.filter {
                 fuzzyScore(query: kw, target: $0.name.lowercased()) != nil
             }
@@ -2320,27 +2418,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let wantKill = rest.lowercased().hasSuffix(" kill")
             let numStr = wantKill ? String(rest.dropLast(5)).trimmingCharacters(in: .whitespaces) : rest
             if let port = Int(numStr), (1...65535).contains(port) {
-                let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-                task.arguments = ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN"]
-                let pipe = Pipe(); task.standardOutput = pipe
-                do { try task.run() } catch {
+                let listeners: [(name: String, pid: Int32)]
+                do { listeners = try Self.portListeners(port) } catch {
                     items = [Item(title: "无法查询端口", subtitle: error.localizedDescription, action: {})]
                     reload(); return
                 }
-                let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                task.waitUntilExit()
-                let lines = out.split(separator: "\n").dropFirst()
-                if lines.isEmpty {
+                if listeners.isEmpty {
                     items = [Item(title: "端口 \(port) 没人占", subtitle: "空闲", action: {})]
                 } else {
-                    items = lines.map { line in
-                        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-                        let proc = parts.first.map(String.init) ?? "?"
-                        let pid = parts.count > 1 ? String(parts[1]) : "?"
-                        return Item(title: "\(proc) (PID \(pid)) 占着 \(port)",
-                                    subtitle: wantKill ? "回车杀掉这个进程" : "要杀在后面加 kill") {
-                            if wantKill, let pidInt = Int32(pid) { kill(pidInt, SIGTERM) }
+                    items = listeners.map { listener in
+                        Item(title: "\(listener.name) (PID \(listener.pid)) 占着 \(port)",
+                             subtitle: wantKill ? "回车杀掉这个进程" : "要杀在后面加 kill") {
+                            // The process may have exited or stopped listening while the result was visible.
+                            let pidInt = listener.pid
+                            guard wantKill, pidInt > 1, let current = try? Self.portListeners(port),
+                                  current.contains(where: { $0.pid == pidInt && $0.name == listener.name }) else { return }
+                            kill(pidInt, SIGTERM)
                         }
                     }
                 }
@@ -2750,17 +2843,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         pasteQueueIndex += 1
     }
     func installPasteQueueMonitor() {
-        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        observeGlobal(.keyDown) { [weak self] event in
             guard let self, !self.pasteQueue.isEmpty,
                   event.modifierFlags.contains(.command),
                   event.charactersIgnoringModifiers?.lowercased() == "v" else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.advancePasteQueue() }
+            self.schedulePasteAdvance()
+        }
+    }
+
+    private func schedulePasteAdvance() {
+        let change = lastChangeCount
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, !self.pasteQueue.isEmpty, self.lastChangeCount == change,
+                  NSPasteboard.general.changeCount == change else { return }
+            self.advancePasteQueue()
         }
     }
 
     func startClipboardWatcher() {
+        guard clipboardTimer == nil else { return }
         installPasteQueueMonitor()
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self else { return }
             let pb = NSPasteboard.general
             guard pb.changeCount != self.lastChangeCount else { return }
@@ -3042,6 +3145,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     // System commands: lock / sleep / restart / shutdown / logout / empty trash.
     // Restart, shutdown and logout go through Finder, which prompts to save
     // open documents first, so a stray Enter cannot lose work silently.
+    private static func portListeners(_ port: Int) throws -> [(name: String, pid: Int32)] {
+        let task = Process(), pipe = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        task.arguments = ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN"]
+        task.standardOutput = pipe
+        try task.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").dropFirst().compactMap { row in
+            let fields = row.split(maxSplits: 2, whereSeparator: { $0.isWhitespace })
+            guard fields.count >= 2, let pid = Int32(fields[1]) else { return nil }
+            return (String(fields[0]), pid)
+        }
+    }
+
     func runShell(_ path: String, _ args: [String]) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)

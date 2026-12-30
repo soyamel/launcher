@@ -132,6 +132,7 @@ final class ChatReader {
     private var renderedID: String?
     private var loading: Task<Void, Never>?
     private var reading: Task<Void, Never>?
+    private var visit = UUID()
     private var awaitingFocus = false
     private var rendering = false
     private var origin: NSPoint?
@@ -227,8 +228,11 @@ final class ChatReader {
 
     func reset(clearInput: Bool = true) {
         guard let pluginAliases = plugin?.manifest.aliases else { return }
+        visit = UUID()
         reading?.cancel()
+        reading = nil
         loading?.cancel()
+        loading = nil
         closeComposer(focus: false)
         clearPreviewTools()
         pendingReply = false
@@ -528,6 +532,7 @@ final class ChatReader {
     @MainActor
     private func reveal(_ plugin: SessionPlugin, operation: String, id: String?, message: String? = nil, instance: String) async -> ChatResult {
         guard let app, !temporaryOperation, plugin.enabled else { return ChatResult(notice: "操作已取消。", sent: false) }
+        let currentVisit = visit
         temporaryOperation = true
         // Keep the composer intact while the user-requested action activates the client.
         let delegate = app.panel.delegate
@@ -536,7 +541,7 @@ final class ChatReader {
         app.panel.delegate = delegate
         let response = await requests.read(plugin, operation: operation, id: id, message: message, instance: instance)
         temporaryOperation = false
-        if self.plugin?.key == plugin.key && !app.panel.isVisible {
+        if currentVisit == visit, self.plugin?.key == plugin.key && !app.panel.isVisible {
             NSApp.activate(ignoringOtherApps: true)
             app.panel.makeKeyAndOrderFront(nil)
             app.panel.makeFirstResponder(composer?.input ?? app.field)
@@ -549,10 +554,11 @@ final class ChatReader {
               !temporaryOperation, composer == nil else { return }
         reading?.cancel()
         pendingReply = false
+        let currentVisit = visit
         Task { @MainActor [weak self] in
-            guard let self, self.plugin?.key == plugin.key else { return }
+            guard let self, self.visit == currentVisit, self.plugin?.key == plugin.key else { return }
             var result = await reveal(plugin, operation: "refreshHidden", id: nil, instance: instance)
-            guard self.plugin?.key == plugin.key, plugin.enabled else { return }
+            guard visit == currentVisit, self.plugin?.key == plugin.key, plugin.enabled else { return }
             if let row = result.chats.first, !result.messages.isEmpty {
                 remember(result, row: row, plugin: plugin)
                 let label = lastPreview?.label ?? "上次预览"
