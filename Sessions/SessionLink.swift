@@ -1,17 +1,16 @@
 import AppKit
 
 enum SessionLink {
-    // The desktop app uses different routes for local threads and hosted
-    // conversations. The hosted route is HTTPS, so always name its handler.
-    static func desktopOnly(_ url: URL) -> Bool {
-        if url.scheme?.lowercased() == "codex" { return true }
+    static func isChatGPT(_ url: URL) -> Bool {
+        if url.scheme?.lowercased() == "chatgpt" { return true }
         guard let host = url.host?.lowercased() else { return false }
         return host == "chatgpt.com" || host.hasSuffix(".chatgpt.com") || host == "chat.openai.com"
     }
 
     static func open(_ url: URL) {
+        guard !isChatGPT(url) else { return }
         let workspace = NSWorkspace.shared
-        guard desktopOnly(url) else {
+        guard url.scheme?.lowercased() == "codex" else {
             workspace.open(url)
             return
         }

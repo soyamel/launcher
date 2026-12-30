@@ -6,6 +6,8 @@ struct SessionPlugin {
         let name: String
         let version: String
         let command: String
+        let shortcut: String?
+        let emptyHint: String?
         let capabilities: [String]?
         let aliases: [String]?
     }
@@ -14,7 +16,8 @@ struct SessionPlugin {
         let text: String
     }
     struct Session: Decodable {
-        var isCloudChat: Bool { state == "ChatGPT" && url.host == "chatgpt.com" }
+        // Older providers may identify a hosted conversation by state or link alone.
+        var isChatGPT: Bool { state?.lowercased() == "chatgpt" || SessionLink.isChatGPT(url) }
         let title: String
         let project: String
         let projectPath: String?
@@ -28,6 +31,7 @@ struct SessionPlugin {
         let endsInQuestion: Bool?
         let watchPath: String?
         let messages: [Message]?
+        let latestMessage: Message?
     }
 
     static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -72,28 +76,33 @@ struct SessionPlugin {
     var key: String { folder.lastPathComponent }
     func supports(_ feature: String) -> Bool { manifest.capabilities?.contains(feature) == true }
 
+    private func sessions(_ data: Data) throws -> [Session] {
+        try JSONDecoder().decode([Session].self, from: data).filter { !$0.isChatGPT }
+    }
+
     func load(projectIndex: Bool = false) throws -> [Session] {
-        try JSONDecoder().decode([Session].self, from: invoke(projectIndex ? "projectIndex" : nil))
+        try sessions(invoke(projectIndex ? "projectIndex" : nil))
     }
 
     // A missing row could simply be outside the provider's recent list.
-    func archived(_ requested: Set<SessionID>) -> Set<SessionID> {
-        guard supports("archivedIDs") else { return [] }
+    func hidden(_ requested: Set<SessionID>, missingPins: Bool = false) -> Set<SessionID> {
+        let operation = missingPins && supports("hiddenIDs") ? "hiddenIDs" : "archivedIDs"
+        guard supports(operation) else { return [] }
         let keys = requested.filter { $0.provider == key }
-        guard !keys.isEmpty, let data = try? invoke("archivedIDs", ids: keys.map(\.id)),
+        guard !keys.isEmpty, let data = try? invoke(operation, ids: keys.map(\.id)),
               let ids = try? JSONDecoder().decode(Set<String>.self, from: data) else { return [] }
         return keys.filter { ids.contains($0.id) }
     }
 
     func preview(ids: [String]) throws -> [Session] {
         guard supports("preview"), !ids.isEmpty else { return [] }
-        return try JSONDecoder().decode([Session].self, from: invoke("preview", ids: ids))
+        return try sessions(invoke("preview", ids: ids))
     }
 
-    func history(id: String) throws -> [Message] {
-        guard supports("history") else { return [] }
-        let rows = try JSONDecoder().decode([Session].self, from: invoke("history", ids: [id]))
-        return rows.first { $0.id == id }?.messages ?? []
+    func history(id: String) throws -> Session? {
+        guard supports("history") else { return nil }
+        let rows = try sessions(invoke("history", ids: [id]))
+        return rows.first { $0.id == id }
     }
 
     func send(id: String, message: String) throws {
@@ -102,9 +111,9 @@ struct SessionPlugin {
     }
 
     func create(from source: Session, message: String) throws -> Session {
-        guard supports("create"), let id = source.id, source.projectPath != nil else { throw CocoaError(.featureUnsupported) }
+        guard supports("create"), !source.isChatGPT, let id = source.id, source.projectPath != nil else { throw CocoaError(.featureUnsupported) }
         let data = try invoke("create", ids: [id], message: message, source: source)
-        let rows = try JSONDecoder().decode([Session].self, from: data)
+        let rows = try sessions(data)
         guard rows.count == 1, let row = rows.first, let created = row.id, !created.isEmpty, created != id,
               row.projectPath == source.projectPath, row.projectId == source.projectId else { throw CocoaError(.fileReadCorruptFile) }
         return row

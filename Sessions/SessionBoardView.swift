@@ -273,7 +273,7 @@ final class SessionBoardView: NSView {
         hint.stringValue = choices.isEmpty ? "输入对话编号，例如 ss p 1 2 3 4" :
             bindings.label("dropdown") + " 展开对话菜单"
         if latest {
-            let navigation = field.stringValue.lowercased() == "ss pp" ?
+            let navigation = field.stringValue.lowercased().dropFirst(2) == " pp" ?
                 "HJKL 移动    " + bindings.label("switchProject") + " 切项目" : "方向键移动"
             hint.stringValue = navigation + "    " + bindings.label("reply") + " 原地回复    " +
                 bindings.label("select") + " 固定这组    " + bindings.label("back") + " 返回原布局"

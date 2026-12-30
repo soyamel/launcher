@@ -1,0 +1,8 @@
+{
+  "name": "Claude Code",
+  "version": "1.1.0",
+  "command": "ss",
+  "shortcut": "sa",
+  "emptyHint": "在终端运行 claude，登录并开始对话后再打开 sa",
+  "capabilities": ["preview", "history", "liveStatus", "sessionOnly", "internalReader", "send"]
+}

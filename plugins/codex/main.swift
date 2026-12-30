@@ -120,7 +120,7 @@ struct CodexThread: Decodable {
                 buffer.append(chunk)
             }
         }
-        guard try call(1, "initialize", ["clientInfo": ["name": "launcher", "version": "1.5.1"],
+        guard try call(1, "initialize", ["clientInfo": ["name": "launcher", "version": "1.6.0"],
                                          "capabilities": ["experimentalApi": true]]) != nil
         else { throw CocoaError(.fileReadUnknown) }
         try write(["method": "initialized"])
@@ -144,7 +144,8 @@ struct CodexThread: Decodable {
             }
             guard let page = response,
                   let entries = page["data"] as? [Object] else { throw CocoaError(.fileReadUnknown) }
-            let batch = try JSONDecoder().decode([CodexThread].self, from: JSONSerialization.data(withJSONObject: entries))
+            let local = entries.filter { ($0["source"] as? String)?.lowercased() != "chatgpt" }
+            let batch = try JSONDecoder().decode([CodexThread].self, from: JSONSerialization.data(withJSONObject: local))
             for thread in batch where seen.insert(thread.id).inserted {
                 guard indexOnly else { threads.append(thread); continue }
                 let project = detached.contains(thread.id) ? "" : (thread.projectId ?? thread.cwd)
@@ -180,13 +181,11 @@ struct CodexThread: Decodable {
             guard ids.count == 1, !detached.contains(ids[0]),
                   let message = request.message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { throw CocoaError(.fileNoSuchFile) }
-            // A linked project may have only ChatGPT cards. Resolve its local root
-            // again from the desktop catalog before starting a fresh Codex thread.
-            let local = threads.first { $0.id == ids[0] }.map { Snapshot($0, detailed: false, readEvents: false) }
-            guard let source = local ?? ChatCatalog.rows(ids: ids, index: false).first,
-                  let root = source.projectPath, root == request.projectPath, source.projectId == request.projectId,
-                  root.hasPrefix("/"), FileManager.default.fileExists(atPath: root, isDirectory: &directory),
+            guard let source = threads.first(where: { $0.id == ids[0] }),
+                  source.cwd == request.projectPath, source.projectId == request.projectId,
+                  source.cwd.hasPrefix("/"), FileManager.default.fileExists(atPath: source.cwd, isDirectory: &directory),
                   directory.boolValue else { throw CocoaError(.fileNoSuchFile) }
+            let root = source.cwd
             var start: Object = ["cwd": root]
             if let project = source.projectId { start["projectId"] = project }
             guard let raw = try call(104, "thread/start", start)?["thread"] as? Object else {
@@ -234,11 +233,10 @@ struct CodexThread: Decodable {
                 }
             }
             if !detailed { snapshot.reply = nil }
+            snapshot.latestMessage = detailed ? snapshot.latestMessage?.excerpt : nil
             result.append(snapshot)
         }
         if indexOnly || operation == "list" || operation == "preview" {
-            let local = Set(result.map(\.id))
-            result += ChatCatalog.rows(ids: ids, index: indexOnly).filter { !local.contains($0.id) }
             result.sort { $0.updatedAt > $1.updatedAt }
         }
         return result
@@ -273,8 +271,40 @@ struct Snapshot: Encodable {
     struct Message: Encodable {
         let role: String
         let text: String
+        var id: String? = nil
+        var excerpt: Message { Message(role: role, text: String(text.prefix(1200)), id: id) }
+
+        // Only visible messages. In particular, raw user response items can
+        // contain injected context that is not a chat message.
+        static func visible(_ event: [String: Any], _ payload: [String: Any]) -> Message? {
+            let kind = payload["type"] as? String
+            if event["type"] as? String == "response_item" {
+                guard kind == "message", payload["role"] as? String == "assistant",
+                      ["commentary", "final_answer"].contains(payload["phase"] as? String ?? ""),
+                      let parts = payload["content"] as? [[String: Any]] else { return nil }
+                let text = parts.compactMap { $0["type"] as? String == "output_text" ? $0["text"] as? String : nil }.joined()
+                return text.isEmpty ? nil : Message(role: "assistant", text: text, id: payload["id"] as? String)
+            }
+            guard event["type"] as? String == "event_msg" else { return nil }
+            if kind == "item_completed", let item = payload["item"] as? [String: Any],
+               let type = item["type"] as? String, type == "AgentMessage" || type == "UserMessage",
+               let parts = item["content"] as? [[String: Any]] {
+                let text = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                return text.isEmpty ? nil : Message(role: type == "UserMessage" ? "user" : "assistant",
+                                                    text: text, id: item["id"] as? String)
+            }
+            if kind == "agent_message" || kind == "user_message", let text = payload["message"] as? String, !text.isEmpty {
+                return Message(role: kind == "user_message" ? "user" : "assistant", text: text)
+            }
+            if kind == "task_complete" || kind == "turn_complete",
+               let text = payload["last_agent_message"] as? String, !text.isEmpty {
+                return Message(role: "assistant", text: text)
+            }
+            return nil
+        }
     }
     var messages: [Message]?
+    var latestMessage: Message?
 
     // Load visible text only. No tool calls, reasoning or developer context.
     mutating func collectMessages(_ turns: [[String: Any]]) {
@@ -296,12 +326,22 @@ struct Snapshot: Encodable {
                     role = "assistant"
                 default: continue
                 }
-                if !text.isEmpty { rows.append(Message(role: role, text: text)) }
+                if !text.isEmpty { rows.append(Message(role: role, text: text, id: item["id"] as? String)) }
             }
         }
-        if let reply, (state == "Running" || state == "Need input" || rows.last?.role != "assistant"),
-           rows.last?.text.hasPrefix(reply) != true {
-            rows.append(Message(role: "assistant", text: reply))
+        // The turn summary may trail the file. Never replay a previous
+        // assistant reply after a newer user input, or truncate a longer item.
+        if let latest = latestMessage {
+            if let id = latest.id, let i = rows.lastIndex(where: { $0.id == id && $0.role == latest.role }) {
+                if latest.text.hasPrefix(rows[i].text) { rows[i] = latest }
+            } else if !rows.contains(where: { $0.role == latest.role && $0.text == latest.text }) {
+                if let last = rows.last, last.role == latest.role, last.id == nil || latest.id == nil,
+                   latest.text.hasPrefix(last.text) || last.text.hasPrefix(latest.text) {
+                    if latest.text.count > last.text.count { rows[rows.count - 1] = latest }
+                } else {
+                    rows.append(latest)
+                }
+            }
         }
         messages = rows
     }
@@ -331,19 +371,6 @@ struct Snapshot: Encodable {
         }
     }
 
-    init(chat: UUID, title: String, project: String?, path: String?, time: Double) {
-        id = chat
-        self.title = title.isEmpty ? "ChatGPT" : title
-        self.project = project ?? ""
-        projectPath = path
-        url = URL(string: "https://chatgpt.com/c/" + chat.uuidString.lowercased())!
-        updatedAt = time
-        state = "ChatGPT"
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        reply = "最近更新 · " + formatter.string(from: Date(timeIntervalSince1970: time)) + "\n⌘↵ 在 ChatGPT 查看和回复"
-    }
-
     init(_ thread: CodexThread, detailed: Bool, readEvents: Bool, activity: Double? = nil) {
         id = thread.id
         title = thread.title
@@ -353,7 +380,7 @@ struct Snapshot: Encodable {
         url = thread.url
         updatedAt = activity ?? (readEvents ? thread.activityTime() : thread.updatedAt)
         if readEvents, let path = thread.path {
-            if detailed && FileManager.default.fileExists(atPath: path) { watchPath = path }
+            if FileManager.default.fileExists(atPath: path) { watchPath = path }
             readTail(path, detailed: detailed || Date().timeIntervalSince1970 - updatedAt < 180)
             if state == "Unknown" && !detailed && Date().timeIntervalSince1970 - updatedAt >= 180 {
                 readTail(path, detailed: true)
@@ -380,34 +407,29 @@ struct Snapshot: Encodable {
             guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let payload = event["payload"] as? [String: Any],
                   let type = payload["type"] as? String else { continue }
-            if event["type"] as? String == "response_item" {
+            let response = event["type"] as? String == "response_item"
+            if response {
                 if state == "Unknown" { questions.visit(payload) }
-                continue
-            }
-            guard event["type"] as? String == "event_msg" else { continue }
-            if state == "Done", ["task_started", "turn_started", "turn_aborted", "task_complete", "turn_complete"].contains(type) { break }
-            if state == "Unknown" {
-                switch type {
-                case "task_started", "turn_started": state = "Running"
-                case "turn_aborted": state = "Stopped"
-                case "task_complete", "turn_complete": state = "Done"
-                default: break
+            } else {
+                guard event["type"] as? String == "event_msg" else { continue }
+                if state == "Done", ["task_started", "turn_started", "turn_aborted", "task_complete", "turn_complete"].contains(type) { break }
+                if state == "Unknown" {
+                    switch type {
+                    case "task_started", "turn_started": state = "Running"
+                    case "turn_aborted": state = "Stopped"
+                    case "task_complete", "turn_complete": state = "Done"
+                    default: break
+                    }
                 }
             }
-            if reply == nil {
-                var text: String?
-                if type == "task_complete" || type == "turn_complete" { text = payload["last_agent_message"] as? String }
-                if type == "agent_message" { text = payload["message"] as? String }
-                if type == "item_completed", let item = payload["item"] as? [String: Any],
-                   item["type"] as? String == "AgentMessage",
-                   let parts = item["content"] as? [[String: Any]] {
-                    text = parts.compactMap { $0["text"] as? String }.joined(separator: " ")
-                }
-                if let text, !text.isEmpty {
+            if latestMessage == nil || reply == nil, let message = Message.visible(event, payload) {
+                if latestMessage == nil { latestMessage = message }
+                if reply == nil, message.role == "assistant" {
                     if revision == nil { revision = event["timestamp"] as? String }
-                    capture(text)
+                    capture(message.text)
                 }
             }
+            if response { continue }
             // A prompt from an older turn must never leak into the next one.
             if state != "Unknown" {
                 if state == "Done", reply == nil {
@@ -419,7 +441,10 @@ struct Snapshot: Encodable {
         }
         if let question = questions.pending, state == "Running" || state == "Unknown" {
             state = "Need input"
-            if detailed { reply = question }
+            if detailed {
+                reply = question
+                latestMessage = Message(role: "assistant", text: question)
+            }
         }
     }
 }
@@ -455,6 +480,15 @@ do {
     let request = operation == "list" ? Request(ids: [], message: nil)
         : try JSONDecoder().decode(Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
     if operation == "history" && request.ids.count != 1 { exit(3) }
+    if operation == "hiddenIDs" {
+        // Only missing pins need the legacy catalog check. Keep archivedIDs archive-only.
+        let excluded = ChatCatalog.legacyPins(request.ids)
+        let remaining = request.ids.filter { !excluded.contains($0) }
+        let archived = remaining.isEmpty ? [] : try CodexThread.snapshots(
+            using: cli, request: Request(ids: remaining, message: nil), operation: "archivedIDs")
+        try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(excluded.union(archived.map(\.id))))
+        exit(0)
+    }
     let snapshots = try CodexThread.snapshots(using: cli, request: request, operation: operation)
     if operation == "send" || operation == "create" {
         guard request.ids.count == 1, let thread = snapshots.first,

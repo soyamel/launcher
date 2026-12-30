@@ -149,8 +149,8 @@ final class SessionBoard {
         let choices = readerKeys.compactMap { $0 }.compactMap(project)
         if readerKeys.indices.contains(slot), let key = readerKeys[slot] {
             guard let active = project(key) else { return nil }
-            if !active.source.isCloudChat && active.source.state != "Queued" { return active }
-            return choices.first { $0.key == active.key && !$0.source.isCloudChat && $0.source.state != "Queued" } ?? active
+            if active.source.state != "Queued" { return active }
+            return choices.first { $0.key == active.key && $0.source.state != "Queued" } ?? active
         }
         // A blank card is unambiguous only when the group belongs to one project.
         return projectForEmptySlot(in: readerKeys)
@@ -165,7 +165,7 @@ final class SessionBoard {
             return SessionProject(plugin, row)
         }
         guard choices.count == occupied.count, projects.unique(choices).count == 1 else { return nil }
-        return choices.first { !$0.source.isCloudChat && $0.canCreate } ?? choices.first { $0.canCreate }
+        return choices.first { $0.canCreate }
     }
 
     func prepareNewChat() -> (slot: Int, replacing: Bool) {
@@ -458,7 +458,7 @@ final class SessionBoard {
     func focus(_ index: Int, edit: Bool) {
         saveDraft()
         selected = index
-        editing = edit && slots[index].flatMap { cache[$0]?.isCloudChat } != true
+        editing = edit
         if edit, let key = slots[index] { markRead(key) }
         draw(focus: true)
     }
@@ -475,7 +475,7 @@ final class SessionBoard {
     }
 
     func replyInPreview() {
-        guard let key = sidebar.key, cache[key]?.state != "Queued", cache[key]?.isCloudChat != true,
+        guard let key = sidebar.key, cache[key]?.state != "Queued",
               providers[key.provider]?.supports("send") == true,
               destination(for: key) != nil else { NSSound.beep(); return }
         markRead(key)
@@ -499,7 +499,7 @@ final class SessionBoard {
             key = slot
             text = view.field.stringValue
         } else { return }
-        guard let provider = providers[key.provider], cache[key]?.isCloudChat != true,
+        guard let provider = providers[key.provider],
               provider.supports("send"), !sending.contains(key), destination(for: key) != nil else { return }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         drafts[key] = inline ? nil : text
@@ -736,7 +736,7 @@ final class SessionBoard {
                               let rows = try? plugin.preview(ids: keys.map { $0.id }) else { return (keys, [], []) }
                         let found = Set(rows.compactMap(\.id))
                         let missing = Set(keys.filter { !found.contains($0.id) })
-                        return (keys, rows, plugin.archived(missing))
+                        return (keys, rows, plugin.hidden(missing, missingPins: true))
                     }
                 }
                 for await (keys, rows, hidden) in group {
@@ -763,7 +763,8 @@ final class SessionBoard {
                         let old = self.cache[key]
                         self.cache[key] = row
                         if self.reader.key == key, let plugin = current[key.provider],
-                           old?.revision != row.revision || old?.state != row.state || old?.reply != row.reply {
+                           old?.revision != row.revision || old?.state != row.state || old?.reply != row.reply ||
+                           old?.updatedAt != row.updatedAt || old?.latestMessage != row.latestMessage {
                             self.reader.refresh(row, from: plugin)
                         }
                         let reading = self.reader.key == key || self.sidebar.replyKey == key
@@ -788,7 +789,7 @@ final class SessionBoard {
 
     private func drawReader() {
         guard let key = reader.key, let row = cache[key], let index = readerKeys.firstIndex(of: key) else { return }
-        let canSend = !row.isCloudChat && row.state != "Queued" && readerDestination != nil && providers[key.provider]?.supports("send") == true
+        let canSend = row.state != "Queued" && readerDestination != nil && providers[key.provider]?.supports("send") == true
         let status = unavailable.contains(key) ? "不可用" : SessionStatus(row, unread: false).label
         let tag = projectTag(key)
         let title = [numbers[key].map { "#" + String($0) }, tag?.name ?? row.project, row.title]
@@ -822,9 +823,10 @@ final class SessionBoard {
             let state = missing ? "不可用" : (status?.label ?? "加载中…")
             let tag = projectTag(key)
             let source = [numbers[key].map { "#\($0)" }, provider?.manifest.name, tag?.name ?? row?.project].compactMap { $0 }.joined(separator: " · ")
+            let latest = row?.latestMessage.map { ($0.role == "user" ? "你 · " : "") + $0.text }
             card.update(title: row?.title ?? "加载中…", source: source,
                         state: state, status: missing ? nil : status,
-                        text: missing ? "暂时无法读取对话" : (row?.reply ?? (row?.state == "Queued" ? "等待 Codex 启动对话 · ⌘↵ 打开" : "正在读取最新回复…")),
+                        text: missing ? "暂时无法读取对话" : (latest ?? row?.reply ?? (row?.state == "Queued" ? "等待 Codex 启动对话 · ⌘↵ 打开" : "正在读取最新回复…")),
                         project: tag)
         }
     }
@@ -835,7 +837,7 @@ final class SessionBoard {
         let key = slots[selected]
         let row = key.flatMap { cache[$0] }
         let plugin = key.flatMap { providers[$0.provider] }
-        let canSend = row?.isCloudChat != true && row?.state != "Queued" && destination != nil && plugin?.supports("send") == true
+        let canSend = row?.state != "Queued" && destination != nil && plugin?.supports("send") == true
         let tag = key.flatMap { projectTag($0) }
         let target = [plugin?.manifest.name, tag?.name ?? row?.project, row?.title].compactMap { $0 }.joined(separator: " · ")
         let wasEditable = view.field.isEditable

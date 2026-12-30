@@ -140,6 +140,7 @@ extension AppDelegate {
                 return true
             }
             if !event.isARepeat, let url = board.previewDestination {
+                if url.scheme == "spark-reader" { performSession(.expand); return true }
                 hidePanel(restoreFocus: false)
                 SessionLink.open(url)
             }
@@ -179,7 +180,7 @@ extension AppDelegate {
 
     func stageSession(_ key: SessionID) {
         guard board.acceptCandidate(key) else { NSSound.beep(); return }
-        field.stringValue = "ss "
+        field.stringValue = sessionScope.rawValue + " "
         showSessions("")
         panel.makeFirstResponder(field)
         field.currentEditor()?.moveToEndOfDocument(nil)
@@ -199,6 +200,7 @@ extension AppDelegate {
             case .slot(let index): board.switchReader(to: index)
             case .move(let direction): board.moveReader(direction)
             case .open:
+                if board.readerDestination?.scheme == "spark-reader" { return }
                 guard let url = board.readerDestination else { NSSound.beep(); return }
                 hidePanel(restoreFocus: false)
                 SessionLink.open(url)
@@ -224,7 +226,7 @@ extension AppDelegate {
         }
         func choose(_ index: Int, group: Bool = false) {
             board.choose(index, group: group)
-            field.stringValue = group ? "ss p " : "ss "
+            field.stringValue = sessionScope.rawValue + (group ? " p " : " ")
             update(query: field.stringValue)
             panel.makeFirstResponder(field)
             field.currentEditor()?.moveToEndOfDocument(nil)
@@ -241,12 +243,12 @@ extension AppDelegate {
             case .select:
                 if loadingSessions { pendingSessionCommand = .select; return }
                 guard board.confirmPreview() else { NSSound.beep(); return }
-                field.stringValue = "ss p"
+                field.stringValue = sessionScope.rawValue + " p"
                 display()
                 return
             case .back:
                 pendingSessionCommand = nil
-                field.stringValue = "ss p"
+                field.stringValue = sessionScope.rawValue + " p"
                 if board.hasSavedLayout { display() }
                 else { update(query: field.stringValue) }
                 return
@@ -266,6 +268,7 @@ extension AppDelegate {
                   let project = board.emptySlotProject() else { NSSound.beep(); return }
             showProjectPrompt(.create(project))
         case .switchProject:
+            if sessionScope.sessionOnly { NSSound.beep(); return }
             if board.live.projectPicker != nil {
                 if !board.choosingCandidate { board.toggleDropdown() }
                 performSession(.move(.down))
@@ -274,12 +277,12 @@ extension AppDelegate {
             pendingSessionCommand = nil
             openWhenLoaded = false
             board.live.pendingMoves.removeAll()
-            field.stringValue = "ss pp"
+            field.stringValue = sessionScope.rawValue + " pp"
             showSessions("pp", openingProjects: true)
             panel.makeFirstResponder(field)
             field.currentEditor()?.moveToEndOfDocument(nil)
         case .latest:
-            field.stringValue = "ss pp"
+            field.stringValue = sessionScope.rawValue + " pp"
             update(query: field.stringValue)
             panel.makeFirstResponder(field)
             field.currentEditor()?.moveToEndOfDocument(nil)
@@ -360,6 +363,10 @@ extension AppDelegate {
                 return
             }
             guard let key else { NSSound.beep(); return }
+            if plugins.contains(where: { $0.key == key.provider && !$0.supports("send") }) {
+                performSession(.expand)
+                return
+            }
             guard let index = board.slots.firstIndex(of: key) ?? board.slots.firstIndex(of: nil) else {
                 items[table.selectedRow].subtitle = "All slots full · choose a slot with " + board.bindings.label("slot1") + " … " + board.bindings.label("slot4")
                 table.reloadData()
@@ -374,6 +381,7 @@ extension AppDelegate {
             board.send()
         case .open:
             guard let url = board.destination else { NSSound.beep(); return }
+            if url.scheme == "spark-reader" { performSession(.expand); return }
             if let key = board.slots[board.selected] { board.markRead(key) }
             board.focus(board.selected, edit: false)
             hidePanel(restoreFocus: false)
@@ -391,7 +399,7 @@ extension AppDelegate {
                 group.addTask {
                     let indexOnly = latest && plugin.supports("projectIndex")
                     var list = SessionList(plugin: plugin, rows: try? plugin.load(projectIndex: indexOnly), indexOnly: indexOnly)
-                    if list.rows != nil { list.hidden = plugin.archived(pins.subtracting(list.keys)) }
+                    if list.rows != nil { list.hidden = plugin.hidden(pins.subtracting(list.keys), missingPins: true) }
                     return list
                 }
             }
@@ -441,7 +449,7 @@ extension AppDelegate {
                 guard let self, self.panel.isVisible, self.board.live.visible,
                       self.sessionFilter != nil, self.projectPrompt == nil else { return }
                 let hidden = await Task.detached {
-                    Set(watched.flatMap { $0.plugin.archived($0.keys) })
+                    Set(watched.flatMap { $0.plugin.hidden($0.keys) })
                 }.value
                 guard !Task.isCancelled else { return }
                 if !hidden.isEmpty {
@@ -483,15 +491,29 @@ extension AppDelegate {
             board.live.projectPicker = nil
         }
         board.archiveChanged = { [weak self] hidden in self?.removeArchived(hidden) }
-        let providers = plugins.filter { $0.manifest.command == "ss" && $0.enabled }
+        sessionFilter = keyword
+        let providers = plugins.filter { sessionScope.accepts($0, latest: previewingLatest) && $0.enabled }
+        // Invalidate pending loads as well as cached rows when switching sources.
+        let keys = providers.map { $0.key }
+        if sessionProviders != keys {
+            sessionProviders = keys
+            sessionLoadID = UUID()
+            loadingSessions = false
+            sessionResults = nil
+            board.listRefresh?.cancel()
+            board.previewIndex = nil
+        }
         if providers.isEmpty {
             board.stopLive()
-            items = agentStatusItems()
+            sessionFilter = nil
+            previewCommand = false
+            let name = sessionScope.name
+            items = sessionScope == .all ? agentStatusItems() :
+                [Item(title: name + " 插件未启用", subtitle: "请在 Spark 设置 → Plugins 中安装并启用", action: {})]
             reload()
             return
         }
         if sessionResults == nil && !loadingSessions { board.bindings = SessionBindings() }
-        sessionFilter = keyword
         let preview = board.picking == nil ? SessionPreview(keyword) : nil
         previewCommand = preview != nil || previewingLatest
         if previewingLatest {
@@ -517,11 +539,12 @@ extension AppDelegate {
             if board.live.visible && !previewingLatest { board.setCandidates(items, heading: "正在读取对话…") }
             guard !loadingSessions else { return }
             loadingSessions = true
+            let loadID = sessionLoadID
             let latest = previewingLatest
             let pins = Set(board.slots.compactMap { $0 })
             Task { @MainActor [weak self] in
                 let lists = await Self.fetchSessions(providers, pins: pins, latest: latest)
-                guard let self else { return }
+                guard let self, self.sessionLoadID == loadID else { return }
                 self.loadingSessions = false
                 guard self.panel.isVisible, let filter = self.sessionFilter else { return }
                 // Typing "ss pp" can cross modes while the normal list is in flight.
@@ -618,7 +641,7 @@ extension AppDelegate {
             (list.rows ?? []).compactMap { SessionProject(list.plugin, $0) }
         }.sorted { $0.source.updatedAt > $1.source.updatedAt }
         projects.register(sources)
-        let unique = projects.unique(sources.filter { !$0.source.isCloudChat } + sources.filter { $0.source.isCloudChat })
+        let unique = projects.unique(sources)
         if terms.first?.lowercased() == "alias", board.picking == nil {
             board.listRefresh?.cancel()
             terms.removeFirst()
@@ -638,8 +661,8 @@ extension AppDelegate {
         let word = terms.first?.lowercased() ?? ""
         let named = unique.filter { $0.source.project.lowercased() == word }
         let scoped = unique.first { projects.aliases[$0.key] == word }
-        let shortcut = projects.shortcut(word)
-        if shortcut == nil && projects.isShortcut(word) && board.picking == nil {
+        let shortcut = sessionScope.sessionOnly ? nil : projects.shortcut(word)
+        if !sessionScope.sessionOnly && shortcut == nil && projects.isShortcut(word) && board.picking == nil {
             items = [Item(title: "当前没有 \(word) 对应的对话", subtitle: "输入 ss 和项目别名查看编号", action: {})]
             reload()
             return
@@ -655,7 +678,8 @@ extension AppDelegate {
         for list in results {
             let name = list.plugin.manifest.name
             guard let rows = list.rows else {
-                errors.append(Item(title: "\(name) unavailable", subtitle: "Check the app and sign in, then retry ss", action: {}))
+                let hint = list.plugin.supports("sessionOnly") ? "请检查本机会话目录的读取权限" : "Check the app and sign in, then retry ss"
+                errors.append(Item(title: "\(name) unavailable", subtitle: hint, action: {}))
                 continue
             }
             let aliases = list.plugin.manifest.aliases?.joined(separator: " ") ?? ""
@@ -674,9 +698,11 @@ extension AppDelegate {
                 let label = project.map { projects.label($0, numbered: true) } ?? row.project
                 var title = label.isEmpty ? row.title : "\(label)  ·  \(row.title)"
                 var subtitle = "\(name) · \(when)"
-                if !row.isCloudChat && project != nil && list.plugin.supports("create") { subtitle += " · \(board.bindings.label("newChat")) 新对话" }
+                if project != nil && list.plugin.supports("create") { subtitle += " · \(board.bindings.label("newChat")) 新对话" }
                 if key != nil || row.state != nil { title = "\(status.icon) \(status.label)   \(title)" }
-                if key != nil && preview == nil { subtitle += row.isCloudChat ? " · ↵ 在 ChatGPT 桌面端打开" : " · " + help }
+                if key != nil && preview == nil {
+                    subtitle += list.plugin.supports("send") ? " · " + help : " · 回车阅读 · 只读"
+                }
                 let item = Item(title: title, subtitle: subtitle, opensApp: true, session: key,
                                 projectTag: project.map { projects.tag($0, numbered: true) }) {
                     SessionLink.open(row.url)
@@ -712,12 +738,16 @@ extension AppDelegate {
         }
         if board.picking == nil, shortcut == nil, !word.isEmpty,
            let project = scoped ?? (named.count == 1 ? named.first : nil),
-           (scoped != nil ? terms.isEmpty : terms.count == 1), !project.source.isCloudChat, project.plugin.supports("create") {
+           (scoped != nil ? terms.isEmpty : terms.count == 1), project.plugin.supports("create") {
             items.insert(Item(title: "＋  \(projects.label(project))  ·  新建对话",
                               subtitle: "Enter 输入第一条消息  ·  \(project.location)",
                               projectAction: .create(project), action: {}), at: 0)
         }
-        if keyword.isEmpty && board.picking == nil { items += agentStatusItems(includeSetup: false) }
+        if sessionScope == .all && keyword.isEmpty && board.picking == nil { items += agentStatusItems(includeSetup: false) }
+        if items.isEmpty, keyword.isEmpty, let provider = sessionScope.provider,
+           let hint = providers.first(where: { $0.key == provider })?.manifest.emptyHint {
+            items = [Item(title: "暂无 " + sessionScope.name + " 会话", subtitle: hint, action: {})]
+        }
         if items.isEmpty {
             items = [Item(title: "没有匹配的对话", subtitle: "ss wait 待处理 · ss run 运行中 · ss unread 未读 · ss ? 末尾问句", action: {})]
         }
@@ -761,7 +791,10 @@ extension AppDelegate {
             self.board.projects.shortcut(token).flatMap { self.board.numbers[$0] }
         }
         board.selection = createdLayout.map(SessionPreview.Selection.group) ?? resolved.resolve(index.available)
-        if case .current = board.selection, !board.hasSavedLayout {
+        if case .current = board.selection, sessionScope != .all {
+            let first = initialSessions(items)
+            board.selection = first.isEmpty ? .invalid("没有匹配的对话") : .group(first)
+        } else if case .current = board.selection, !board.hasSavedLayout {
             let first = initialSessions(items)
             if !first.isEmpty { board.selection = .group(first) }
         }

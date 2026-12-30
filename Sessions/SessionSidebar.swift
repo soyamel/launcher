@@ -7,6 +7,7 @@ final class SessionSidebar: NSView {
         let revision: String?
         let updatedAt: Double
         let state: String?
+        let latest: SessionPlugin.Message?
     }
     private struct Snapshot {
         let version: Version
@@ -25,8 +26,7 @@ final class SessionSidebar: NSView {
     var submit: (() -> Void)?
     var draft: String { composer.string }
     var composing: Bool { window?.firstResponder === composer }
-    private let loader = DispatchQueue(label: "launcher.session.selection", qos: .userInitiated)
-    private var pending: DispatchWorkItem?
+    private let stream = SessionHistory()
     private var hover: DispatchWorkItem?
     private var version: Version?
     private var recent: [Snapshot] = []
@@ -239,8 +239,7 @@ final class SessionSidebar: NSView {
     func clear() {
         leave()
         cancelHover()
-        pending?.cancel()
-        pending = nil
+        stream.stop()
         version = nil
         heading.stringValue = "选择一条对话"
         heading.toolTip = nil
@@ -256,7 +255,7 @@ final class SessionSidebar: NSView {
 
     func show(_ key: SessionID, row: SessionPlugin.Session, provider: SessionPlugin,
               label: String, bindings: SessionBindings, project: SessionProjectTag? = nil) {
-        let next = Version(key: key, revision: row.revision, updatedAt: row.updatedAt, state: row.state)
+        let next = Version(key: key, revision: row.revision, updatedAt: row.updatedAt, state: row.state, latest: row.latestMessage)
         source.setSessionLabel(label, project: project)
         heading.stringValue = row.title
         heading.toolTip = row.title
@@ -264,7 +263,6 @@ final class SessionSidebar: NSView {
         let changed = version?.key != key
         if changed { leave() }
         version = next
-        pending?.cancel()
         if changed { history.reset() }
         let shortcut = inList ? "←" : bindings.label("focusPreview")
         let instructions = shortcut + " 进入预览    ·    PgUp / PgDn 翻页    ·    " + bindings.label("expand") + " 放大"
@@ -273,46 +271,34 @@ final class SessionSidebar: NSView {
             recent.append(cached)
             history.render(cached.messages)
             help = instructions
-            return
-        }
-        if row.isCloudChat {
-            history.render([.init(role: "assistant", text: row.reply ?? row.title)])
-            help = bindings.label("open") + " 在 ChatGPT 桌面端打开"
-            return
         }
         if row.state == "Queued" {
+            stream.stop()
             history.render([.init(role: "user", text: row.title)])
             help = "已排队"
             return
         }
-        if history.rows.isEmpty, let reply = row.reply, !reply.isEmpty {
+        if history.rows.isEmpty, let latest = row.latestMessage {
+            history.render([latest])
+        } else if history.rows.isEmpty, let reply = row.reply, !reply.isEmpty {
             history.render([.init(role: "assistant", text: reply)])
         }
-        help = "正在读取对话…"
-        let task = DispatchWorkItem { [weak self] in
-            var messages = (try? provider.history(id: key.id)) ?? []
-            if messages.isEmpty {
-                let reply = row.reply ?? (try? provider.preview(ids: [key.id]))?.first(where: { $0.id == key.id })?.reply
-                if let reply, !reply.isEmpty { messages = [.init(role: "assistant", text: reply)] }
-            }
-            // Keep preview layout work bounded even for chats with very long code blocks.
+        if history.rows.isEmpty { help = "正在读取对话…" }
+        stream.follow(key, row: row, provider: provider, delay: 140_000_000) { [weak self] messages in
+            guard let self, self.version == next else { return }
             let result = Self.excerpt(messages)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.version == next, provider.enabled else { return }
-                self.pending = nil
-                if result.isEmpty {
+            if result.isEmpty {
+                if self.history.rows.isEmpty {
                     self.help = "暂无更多内容    ·    " + bindings.label("expand") + " 放大"
-                    return
                 }
-                self.recent.removeAll { $0.version.key == key }
-                if self.recent.count >= 8 { self.recent.removeFirst() }
-                self.recent.append(Snapshot(version: next, messages: result))
-                self.history.render(result)
-                self.help = instructions
+                return
             }
+            self.recent.removeAll { $0.version.key == key }
+            if self.recent.count >= 8 { self.recent.removeFirst() }
+            self.recent.append(Snapshot(version: next, messages: result))
+            self.history.render(result)
+            self.help = instructions
         }
-        pending = task
-        loader.asyncAfter(deadline: .now() + (changed ? 0.14 : 0.30), execute: task)
     }
 
     private nonisolated static func excerpt(_ messages: [SessionPlugin.Message]) -> [SessionPlugin.Message] {

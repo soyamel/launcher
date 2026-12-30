@@ -18,6 +18,12 @@ Requires Xcode Command Line Tools (`swiftc`): `xcode-select --install`.
 Upgrading a developer-signed copy requires the same signing team.
 Ad-hoc builds may require granting Accessibility permission again.
 
+### Compact app icon
+
+The installer copies [AppIcon.icns](AppIcon.icns) directly into Spark. It contains a single 128 × 128 image, so very large previews may look softer. The original PNG stays outside the app.
+
+To update the artwork, edit [icon.svg](icon.svg) and run `swift scripts/PackIcon.swift icon.svg AppIcon.icns`. Keep three flat fills in drawing order (background, lower feather, upper feather). The packer checks the 1 KiB budget before replacing the icon.
+
 ## Usage
 
 Double-tap **⌘ Command** to open Spark. While reading an AI answer or
@@ -42,7 +48,10 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | type a name | Fuzzy app search, Enter launches |
 | `123*456` | Calculator, Enter copies result |
 | `t: <command>` | Run one non-interactive zsh command from your home folder. Esc stops a running command or closes its output. |
-| `tr <text>` | Chinese ⇄ English translation, Enter copies |
+| `tr <text>` | Translate text with the configured provider. Return copies the result. |
+| `cfg tr` | Choose the translation service, target language and AI translation preferences |
+| `gg <keywords>` | Google search in the default browser |
+| `ggi <keywords>` or `/ggi <keywords>` | Search Google in a new Chrome Incognito window. Requires Automation access to Chrome. If Incognito is unavailable, Spark cancels the search. |
 | paste a URL | Query params expand; Enter a row to edit that value |
 | `bm <kw>` / `bt <kw>` | Chrome bookmarks / tabs, Enter opens/jumps |
 | `wi <kw>` | Switch to a window by title |
@@ -56,9 +65,10 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | `ai <prompt>` | Single-shot AI generation (Gemini), Enter copies |
 | `ai` + Space | AI history (last 100), right-side preview, Tab to scroll it, ⌘⇧⌫ delete one, `ai --clear` clears all |
 | ⌃⇧E | Explain selected text with AI |
-| `cfg` + Space | Press Return to open settings for AI, apps, layouts, plugins, and themes. |
+| `cfg` + Space | Press Return to open settings for AI, translation, apps, layouts, plugins, and themes. |
 | `cfg theme` | Press Return to open the Theme tab directly. Choose a theme from the dropdown or use ↑ and ↓. Changes apply immediately and save automatically. |
 | `lo <name>` | Window layout from `layouts.json` (fuzzy app match) |
+| `cfg lo` | Create, preview and edit window layouts in Settings → Layouts |
 | `/m h/l/k/j…` | Vim-style window tiling |
 | `/h` / `/l` / `/f` | Aliases for `/m h` (left half), `/m l` (right half) and `/m f` (fill available screen) |
 | `/h3` / `/c3` / `/l3` | Aliases for `/m h3` (left third), `/m c3` (middle third) and `/m l3` (right third) |
@@ -68,6 +78,8 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | `hide [app]` | Hide an app’s windows (⌘H) and keep it running. Select the app in normal search to show it again. |
 | `quit [app]` | Quit a running app |
 | `ss [keyword]` | Open recent sessions from enabled plugins by title or project. `ss` + Space also shows Claude Code status. |
+| `sc [keyword]` | Only Codex conversations, with existing Codex shortcuts. |
+| `sa [keyword]` | Only local Claude Code sessions. Return opens the conversation in Spark. Tab replies using the same controls as Codex. |
 | `ss alias [project]` | Find a recent project. Tab edits its optional alias, Return saves, and saving an empty alias clears it. |
 | `ss l` / `ss l2` | With the alias `l`, show that project or select its second most recent chat. |
 | `ss p l1 r2` | Preview chats by project and recency. You can mix these shortcuts with stable conversation numbers. |
@@ -84,6 +96,24 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 **Temporary window aliases.** Keep `/h`, `/l`, `/f`, `/h3`, `/c3` and `/l3` for now. If a future command needs one of these names, remind the user that the alias can be removed or reassigned before changing it. Keep the original `/m` commands available.
 
 Most two-letter commands also work with a slash prefix (`/c`, `/b`, …).
+
+## Translation
+
+Type `cfg tr` to open **翻译**, then click **保存设置** to apply your choices. **中英互译** translates text containing Chinese characters into English and other text into Simplified Chinese. Choose a fixed language to always translate into it. For another language, select **其他语言…** and enter a code supported by the service, such as `th` for Thai.
+
+- **Google 翻译** is the default. Spark sends the text after a 250 ms pause. No API key is needed.
+- **Gemini** uses the key and model from the AI tab. Press Return to send the text and Return again to copy the result.
+- **自定义接口** uses an OpenAI-compatible Chat Completions service. Enter its full HTTPS endpoint, model ID and separate API key. Localhost also accepts HTTP. Leave the key blank for a service without authentication. Changing the address clears the key field. Press Return to translate.
+
+Both AI options use **翻译偏好** for tone, terminology and formatting. This field only affects `tr`. Translation results stay out of AI history. API keys are saved in the local `config.json` file.
+
+## Window layouts
+
+Open `cfg lo` and choose a saved layout or start a new one. Type a description such as “Call it dev. Put VS Code on the left 60%, Chrome at top right and Terminal at bottom right.” Press Return to generate a preview. Follow up with “Make the left side 70%” to refine the draft. You can also load the example without an API key.
+
+**试用** moves windows immediately without saving or automatically restoring their positions. Open the apps first and allow Spark in Accessibility. Each app gets one window. Save the draft, then run `lo dev` to reuse it locally. **全部 JSON** opens the full file including the draft. Manual edits take effect only when you save them.
+
+Generation uses the model and API key in the AI tab. Gemini receives the layout instructions, an example, the display count, your description, the name field and the current draft if present. Each layout request also includes two lists of names, one for currently running desktop apps and one for the remaining apps in Spark’s index. Spark keeps paths, bundle IDs and window titles out of these lists. Generated layouts do not enter AI history. Running a saved layout with `lo` stays local.
 
 ## Themes
 
@@ -103,7 +133,7 @@ Tab opens a reply box below the long preview. The cards and search stay in place
 
 The preview waits briefly for selection to settle before asking the plugin for history. Spark keeps up to eight recent previews in memory while the panel is open, with up to 16,000 characters per preview.
 
-Select a Codex chat and press Command+N to start another chat in the same project. This also works in the four previews and the expanded view. Type the first message and press Return to create and queue it. Esc cancels before submission. Creating from the list leaves pins alone. On a pinned board with a single project, highlight an empty card and press I to start a chat in that exact slot. Command+N also prefers the selected empty card, then the first available card in reading order. For linked ChatGPT projects, this creates a local Codex chat in the linked folder. If all four are occupied, the editor identifies the selected card it will replace after the queue accepts the message. The previous conversation stays in the project. Creating in a temporary preview keeps your saved layout intact. Press Return on the cards to save the new layout.
+Select a Codex chat and press Command+N to start another chat in the same project. This also works in the four previews and the expanded view. Type the first message and press Return to create and queue it. Esc cancels before submission. Creating from the list leaves pins alone. On a pinned board with a single project, highlight an empty card and press I to start a chat in that exact slot. Command+N also prefers the selected empty card, then the first available card in reading order. If all four are occupied, the editor identifies the selected card it will replace after the queue accepts the message. The previous conversation stays in the project. Creating in a temporary preview keeps your saved layout intact. Press Return on the cards to save the new layout.
 
 Project names have consistent colors across the list, cards, preview and menus. Spark remembers the colors locally across restarts and alias changes. Project aliases are optional. With the Codex 1.2 plugin, `ss alias` lists projects from recent chats. Use 1–12 English letters. Spark stores aliases locally by plugin and project ID, falling back to the full working directory. A project shortcut such as `l2` keeps its target while the panel stays open. Reopening the panel recomputes the order by recency.
 
@@ -113,7 +143,9 @@ When the filter is empty, H/J/K/L choose the target slot. Type a title or projec
 
 With Codex 1.3.1, archived conversations disappear from the list and previews. Remaining pins keep their positions. If every pin is archived, `ss p` previews up to four active conversations from the list. The saved layout stays intact until you confirm a replacement. Unarchiving can restore a hidden pin when you reopen Spark.
 
-Codex plugin 1.5 includes ChatGPT chats from the desktop's local catalog in `ss` and `ss pp`. Linked projects use their first local folder for alias matching. Cloud cards show the title and catalog activity time. Press Command+Return on the pinned board or in the latest preview to open the chat in ChatGPT. Spark passes both local and cloud conversation links directly to the installed ChatGPT/Codex desktop app. If it cannot open the app, Spark reports the failure without launching a browser. The catalog can lag behind the service. If the catalog is missing or the desktop account cannot be matched unambiguously, only local threads appear.
+The optional [Claude Code plugin](plugins/claude/README.md) adds local conversations to `ss`. Press Space after `ss`, `sc` or `sa` to enter command mode. Stable numbers are shared across the three views. Use `ss p` to pin a mix of providers. The existing `ss pp` view, project picker, aliases and new-project-chat actions stay with project providers. Use `sa pp` for the four most recent Claude Code sessions.
+
+Codex plugin 1.6 lists only local Codex threads in Spark. ChatGPT conversations are excluded from search, project aliases, previews and the pinned board. Older ChatGPT pins leave empty slots, preserving the positions and numbers of local threads. Opening a Codex thread still uses the installed desktop app.
 
 Press R on the board or enter `ss pp` to check the most recently updated chats. Codex 1.4 ranks by conversation activity, including recent replies, so settings changes alone do not promote older chats. Waiting chats get no special priority here. The four most recent chats qualify for the preview. Those already in your saved layout keep their positions. Newcomers fill the free slots in reading order. The highlight starts on the newest chat, which can be in any slot. Project previews use the same rule. Tab lets you reply without changing your pins. Back in the preview, press Esc to return to your layout or Return to replace it.
 
@@ -152,7 +184,6 @@ Tab focuses the expanded reply box. Shift+Return adds a line. Return sends to th
   `ai-history.json`, `layouts.json`) lives in
   `~/Library/Application Support/Launcher`. Older installs with data in
   the repo folder are migrated automatically (copied, never moved).
-- Translation uses Google Translate's free endpoint, 250 ms debounce.
 
 ## License
 
@@ -164,3 +195,9 @@ MIT
 Type `t: pwd` or `t: cd ~/Desktop && ls` and press Return. Each submission starts a fresh login zsh with standard input closed. Pipes and redirects work. Interactive programs and password prompts need a regular terminal. Commands run with your account permissions and can change files.
 
 The shell exits when the command finishes. Spark keeps the last 96 KiB of combined output and the exit status in memory until Esc. Select text and use Command+C to copy it. While a command runs, Esc requests termination. Press Esc again if a running command needs to be forced to stop. Hiding Spark preserves the result for the next open.
+
+## Regression tests
+
+Run `Tests/regression.sh` on an unlocked macOS desktop. The focus test briefly brings a test panel to the front. Use `Tests/regression.sh --skip-focus` while the screen is locked and run `Tests/panel-recovery.sh` separately after unlocking.
+
+`Tests/commands.sh` runs command routing, arithmetic, malformed input, simulated plugin responses and rapid switching. It uses temporary data, a private pasteboard and a local zsh smoke test. System actions, browser launches, process termination and outbound messages are intercepted or checked at the preview step. Translation and AI requests use local responses. These tests do not verify live service availability or macOS Automation permissions.

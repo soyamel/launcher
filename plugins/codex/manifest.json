@@ -1,7 +1,8 @@
 {
   "name": "Codex",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "command": "ss",
+  "shortcut": "sc",
   "aliases": ["cdx"],
-  "capabilities": ["preview", "send", "liveStatus", "history", "create", "createInLinkedProject", "projectIndex", "archivedIDs"]
+  "capabilities": ["preview", "send", "liveStatus", "history", "create", "projectIndex", "archivedIDs", "hiddenIDs"]
 }

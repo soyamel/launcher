@@ -76,7 +76,7 @@ final class SessionReader: NSView {
     private let heading = NSTextField(labelWithString: "")
     private let hint = NSTextField(labelWithString: "")
     private let scroll = SessionTranscript()
-    private var request: UUID?
+    private let stream = SessionHistory()
     private var selection: NSRange?
     private(set) var key: SessionID?
     var visible: Bool { key != nil }
@@ -194,6 +194,7 @@ final class SessionReader: NSView {
             content.addSubview(self, positioned: .above, relativeTo: nil)
         }
         panel.makeFirstResponder(self)
+        stream.stop()
         self.key = key
         scroll.reset()
         sideIndices = keys.indices.filter { keys[$0] != nil }
@@ -213,6 +214,8 @@ final class SessionReader: NSView {
             scroll.render([.init(role: "user", text: row.title)])
         } else if !preview.isEmpty {
             scroll.render(preview)
+        } else if let latest = row.latestMessage {
+            scroll.render([latest])
         } else {
             scroll.render([.init(role: "assistant", text: row.reply ?? "正在读取对话…")])
         }
@@ -220,15 +223,11 @@ final class SessionReader: NSView {
 
     func refresh(_ row: SessionPlugin.Session, from provider: SessionPlugin) {
         guard let key else { return }
-        guard row.state != "Queued" else { return }
-        let token = UUID()
-        request = token
-        Task { @MainActor [weak self] in
-            let messages = await Task.detached { try? provider.history(id: key.id) }.value
-            guard let self, self.request == token, self.key == key else { return }
-            if let messages, !messages.isEmpty {
+        stream.follow(key, row: row, provider: provider) { [weak self] messages in
+            guard let self else { return }
+            if !messages.isEmpty {
                 self.scroll.render(messages)
-            } else if self.scroll.rows.count <= 1 {
+            } else if self.scroll.rows.isEmpty {
                 self.scroll.render([.init(role: "assistant", text: row.reply ?? "暂时没有可显示的消息")])
             }
         }
@@ -239,7 +238,7 @@ final class SessionReader: NSView {
         let panel = window
         panel?.makeFirstResponder(self)
         setDraft("")
-        request = nil
+        stream.stop()
         key = nil
         scroll.reset()
         removeFromSuperview()

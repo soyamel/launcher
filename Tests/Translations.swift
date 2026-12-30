@@ -1,0 +1,107 @@
+
+private final class MockTranslations: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let body: String
+        switch url.host {
+        case "translate.googleapis.com":
+            precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
+            let params = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
+            let code = params.first { $0.name == "tl" }!.value!
+            body = "[[[\"Google \(code)\",\"input\"],[\"!\",\"\"]]]"
+        case "generativelanguage.googleapis.com":
+            precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer gemini-fake")
+            body = #"{"choices":[{"message":{"content":"Gemini result"}}]}"#
+        case "example.invalid":
+            precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer custom-fake")
+            body = #"{"choices":[{"message":{"content":"Custom result"}}]}"#
+        default: fatalError("Unexpected host")
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@main
+enum TranslationChecks {
+    @MainActor static func main() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let host = AppDelegate()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockTranslations.self]
+        host.translationSession = URLSession(configuration: config)
+        host.buildPanel()
+        // Refuse to write anywhere except the test directory.
+        precondition(host.dataDir == CommandLine.arguments[1])
+        let old = Data(#"{"apiKey":"gemini-fake","model":"demo","systemPrompt":"only-for-ai"}"#.utf8)
+        var cfg = try JSONDecoder().decode(AppDelegate.SparkConfig.self, from: old)
+        precondition(cfg.translation == TranslationSettings())
+        try host.saveConfig(cfg)
+        let g = cfg.translation
+        precondition(g.targetCode(for: "你好") == "en" && g.targetCode(for: "Hi") == "zh-CN")
+        let req = try host.translationRequest("C++ & 🍎", settings: g)
+        precondition(req.url!.absoluteString.contains("C%2B%2B"))
+        host.update(query: "cfg tr")
+        precondition(host.items.first?.title == "翻译设置")
+        host.update(query: "tr input")
+        host.update(query: "tr hello")
+        await host.translateTask?.value
+        precondition(host.items.first?.title == "Google zh-CN!" && host.translateCache["input"] == nil)
+        cfg.translation.target = "ja"
+        try host.saveConfig(cfg)
+        host.update(query: "/tr hello")
+        await host.translateTask?.value
+        precondition(host.items.first?.title == "Google ja!")
+        cfg.translation = TranslationSettings(provider: .gemini, target: "ja",
+            endpoint: "https://example.invalid/v1/chat/completions", model: "custom-model",
+            apiKey: "custom-fake", prompt: "formal")
+        try host.saveConfig(cfg)
+        host.update(query: "tr hello")
+        precondition(host.items.first?.keepsPanelOpen == true && host.items.first?.subtitle.contains("回车翻译") == true)
+        host.activateSelected()
+        await host.translateTask?.value
+        precondition(host.items.first?.title == "Gemini result")
+        cfg.translation.provider = .custom
+        try host.saveConfig(cfg)
+        host.update(query: "tr hello")
+        host.activateSelected()
+        await host.translateTask?.value
+        precondition(host.items.first?.title == "Custom result")
+        let custom = try host.translationRequest("hello", settings: cfg.translation)
+        let body = String(decoding: custom.httpBody!, as: UTF8.self)
+        precondition(body.contains("formal") && body.contains("日语") && body.contains("custom-model"))
+        precondition(!body.contains("only-for-ai") && !body.contains("gemini-fake"))
+        cfg.translation.apiKey = ""
+        let local = try host.translationRequest("hello", settings: cfg.translation)
+        precondition(local.value(forHTTPHeaderField: "Authorization") == nil)
+        cfg.translation.endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+        try cfg.translation.validate()
+        cfg.translation.endpoint = "http://example.invalid"
+        precondition((try? cfg.translation.validate()) == nil)
+        precondition((try? g.parse(Data(), status: 403)) == nil)
+        precondition((try? g.parse(Data(), status: 200)) == nil)
+        let editor = TranslationEditor(host: host)
+        editor.load(host.loadConfig().translation)
+        let controls = editor.subviews.compactMap { $0 as? NSPopUpButton }
+        let key = editor.subviews.compactMap { $0 as? NSSecureTextField }.first!
+        let save = editor.subviews.compactMap { $0 as? NSButton }.first { $0.title == "保存设置" }!
+        precondition(!key.isHidden && key.stringValue == "custom-fake")
+        controls[0].selectItem(at: 0)
+        controls[0].sendAction(controls[0].action, to: controls[0].target)
+        controls[1].selectItem(withTitle: "法语")
+        save.performClick(nil)
+        let stored = host.loadConfig().translation
+        precondition(key.isHidden && stored.provider == .google && stored.target == "fr")
+        precondition(stored.apiKey == "custom-fake" && stored.prompt == "formal")
+        editor.load(cfg.translation)
+        save.performClick(nil)
+        precondition(host.loadConfig().translation == stored)
+        precondition(host.loadConfig().apiKey == "gemini-fake" && host.loadAIHistory().isEmpty)
+        print("PASS: settings migration, language selection, cancellation, cache, all providers, keys and errors")
+    }
+}

@@ -7,7 +7,7 @@ struct SessionProject {
     let key: String
 
     init?(_ plugin: SessionPlugin, _ source: SessionPlugin.Session) {
-        guard let path = source.projectPath, path.hasPrefix("/"), source.id != nil else { return nil }
+        guard !plugin.supports("sessionOnly"), let path = source.projectPath, path.hasPrefix("/"), source.id != nil else { return nil }
         self.plugin = plugin
         self.source = source
         self.path = path
@@ -15,8 +15,7 @@ struct SessionProject {
     }
 
     var canCreate: Bool {
-        plugin.supports("create") && source.state != "Queued" &&
-            (!source.isCloudChat || plugin.supports("createInLinkedProject"))
+        plugin.supports("create") && source.state != "Queued"
     }
 
     var location: String { (path as NSString).abbreviatingWithTildeInPath }
@@ -422,7 +421,7 @@ extension AppDelegate {
                         self.board.hide()
                         self.sessionFilter = nil
                         self.previewCommand = false
-                        self.field.stringValue = "ss "
+                        self.field.stringValue = self.sessionScope.rawValue + " "
                         self.showSessions("", preserving: key)
                         self.board.listRefresh?.cancel()
                         self.board.showLive([key], in: self.panel, field: self.field, table: self.table, plugins: self.plugins)

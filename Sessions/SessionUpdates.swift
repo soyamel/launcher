@@ -34,6 +34,7 @@ final class SessionUpdates {
     private var running = Set<SessionID>()
     private var busy = false
     var reload: (() -> Void)?
+    var pollWhileRunning = false
 
     func clear() {
         timer?.invalidate()
@@ -61,9 +62,13 @@ final class SessionUpdates {
         if let current = signals[key], current.path == path, !current.source.isCancelled { return }
         signals[key] = Signal(path) { [weak self] in
             guard let self else { return }
-            self.pending = true
-            if !self.busy { self.schedule() }
+            self.request()
         }
+    }
+
+    func request() {
+        pending = true
+        if !busy { schedule() }
     }
 
     func finish() {
@@ -72,7 +77,7 @@ final class SessionUpdates {
     }
 
     private func schedule() {
-        let fallback: TimeInterval = running.contains(where: { signals[$0] == nil }) ? 1.5 : 5
+        let fallback: TimeInterval = running.contains(where: { pollWhileRunning || signals[$0] == nil }) ? 1.5 : 5
         let delay = pending ? max(0.08, lastStart + 0.45 - ProcessInfo.processInfo.systemUptime) : fallback
         if let timer, timer.fireDate.timeIntervalSinceNow <= delay { return }
         timer?.invalidate()
@@ -83,4 +88,66 @@ final class SessionUpdates {
     }
 
     deinit { timer?.invalidate() }
+}
+
+// Follow the selected transcript independently of the board's last assistant
+// reply. New inputs and partial messages can arrive with identical metadata.
+@MainActor
+final class SessionHistory {
+    private let updates = SessionUpdates()
+    private var selection: SessionID?
+    private var task: Task<Void, Never>?
+    private var receive: (([SessionPlugin.Message]) -> Void)?
+
+    func stop() {
+        task?.cancel()
+        task = nil
+        selection = nil
+        receive = nil
+        updates.clear()
+        updates.reload = nil
+    }
+
+    func follow(_ key: SessionID, row: SessionPlugin.Session, provider: SessionPlugin,
+                delay: UInt64 = 0, receive: @escaping ([SessionPlugin.Message]) -> Void) {
+        guard row.state != "Queued" else { stop(); return }
+        let changed = selection != key
+        if changed { stop() }
+        selection = key
+        self.receive = receive
+        updates.pollWhileRunning = true
+        updates.reload = { [weak self] in self?.load(key, provider: provider) }
+        if changed {
+            updates.observe(key, row: row)
+            load(key, provider: provider, delay: delay)
+        } else {
+            updates.request()
+        }
+    }
+
+    private func load(_ key: SessionID, provider: SessionPlugin, delay: UInt64 = 0) {
+        guard selection == key, provider.enabled else { stop(); return }
+        updates.begin([key])
+        task = Task { [weak self] in
+            if delay > 0 {
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            let row = await Task.detached(priority: .userInitiated) { () -> SessionPlugin.Session? in
+                if let history = try? provider.history(id: key.id) { return history }
+                return (try? provider.preview(ids: [key.id]))?.first { $0.id == key.id }
+            }.value
+            guard let self, !Task.isCancelled, self.selection == key else { return }
+            guard provider.enabled else { self.stop(); return }
+            if let row { self.updates.observe(key, row: row) }
+            if provider.supports("liveStatus") { self.updates.finish() }
+            else { self.updates.clear() }
+            var messages = row?.messages ?? []
+            if messages.isEmpty, let row {
+                if let latest = row.latestMessage { messages = [latest] }
+                else if let reply = row.reply { messages = [.init(role: "assistant", text: reply)] }
+            }
+            self.receive?(messages)
+        }
+    }
 }

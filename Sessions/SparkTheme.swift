@@ -318,10 +318,11 @@ extension AppDelegate {
                     text.insertionPointColor = colors.accent
                     text.backgroundColor = colors.inset
                     scroll.backgroundColor = colors.inset
-                } else if control is ThemePreview {
+                } else if control is ThemePreview || control is LayoutPreview {
                     control.needsDisplay = true
                 }
             }
+            (view as? TranslationEditor)?.applyColors()
         }
         if let content = window.contentView { style(content) }
     }

@@ -26,28 +26,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>com.johnzhang.launcher</string>
 <key>CFBundleDisplayName</key><string>Spark</string>
 <key>CFBundleName</key><string>Spark</string>
-<key>CFBundleShortVersionString</key><string>1.1.0</string>
+<key>CFBundleShortVersionString</key><string>1.1.1</string>
 <key>LSUIElement</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>NSAppleEventsUsageDescription</key><string>Spark reads Chrome tabs and window info.</string>
 </dict></plist>
 PLIST
 
-# App icon: build .icns from icon.png if present
-if [ -f icon.png ]; then
-  ICON_TMP="$WORK"
-  ICONSET="$ICON_TMP/AppIcon.iconset"
-  mkdir -p "$ICONSET"
-  for sz in 16 32 128 256 512; do
-    sips -z $sz $sz icon.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
-    sips -z $((sz*2)) $((sz*2)) icon.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
-  done
-  ICON="$APP/Contents/Resources/AppIcon.icns"
-  if ! iconutil -c icns "$ICONSET" -o "$ICON"; then
-    echo "Packing PNGs directly because iconutil could not encode the icon set."
-    swift -module-cache-path "$ICON_TMP/cache" scripts/PackIcon.swift "$ICONSET" "$ICON"
-  fi
-fi
+# Ship the compact icon as-is. Never expand the SVG into a multi-resolution set.
+cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 # Preserve the installed app's signing team when upgrading.
 IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development/{print $2; exit}')
