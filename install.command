@@ -26,7 +26,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>com.johnzhang.launcher</string>
 <key>CFBundleDisplayName</key><string>Spark</string>
 <key>CFBundleName</key><string>Spark</string>
-<key>CFBundleShortVersionString</key><string>1.1.4</string>
+<key>CFBundleShortVersionString</key><string>1.1.5</string>
 <key>LSUIElement</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>NSAppleEventsUsageDescription</key><string>Spark reads Chrome tabs and window info.</string>

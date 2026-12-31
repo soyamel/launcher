@@ -226,10 +226,21 @@ The shell exits when the command finishes. Spark keeps the last 96 KiB of combin
 
 ## Regression tests
 
-Run `Tests/regression.sh` on an unlocked macOS desktop. The focus test briefly brings a test panel to the front. Use `Tests/regression.sh --skip-focus` while the screen is locked and run `Tests/panel-recovery.sh` separately after unlocking.
+Run `Tests/regression.sh` on an unlocked Mac with the Xcode Command Line Tools, Python 3 and the macOS SDK installed. The runner prints each suite's result and duration, continues after failures, then exits with a nonzero status if any suite failed. AppKit tests can briefly take focus. Use `--skip-focus` to omit the panel recovery check.
 
-`Tests/commands.sh` runs command routing, arithmetic, malformed input, simulated plugin responses and rapid switching. It uses temporary data, a private pasteboard and a local zsh smoke test. System actions, browser launches, process termination and outbound messages are intercepted or checked at the preview step. Translation and AI requests use local responses. These tests do not verify live service availability or macOS Automation permissions.
+| Suite | Checks |
+|---|---|
+| `commands` | Search and aliases, calculator, help, URL and bookmark handling, browser tabs, files, VS Code, app management, 14 system actions, tiling, screens, ports, timers, clipboard, snippets, notes, messages, AI history, six settings tabs, themes and local zsh output |
+| `incognito`, `incognito-asan` | Search encoding, mode check before navigation, repeated Return, cleared private queries, stale rows and focus restoration. The second build uses release optimization and Address Sanitizer. |
+| `translations`, `layouts` | All AI and translation provider pairs, CLI isolation, selected-text explanations, timeouts, errors, layout generation, geometry, edits and save conflicts |
+| `restart` | Duplicate requests, normal and slow exits, cancelled saves, permission errors, unresponsive apps, force-quit confirmation and recovery |
+| `session-updates`, `session-scopes`, `teams` | Session filters, shortcuts, preview cards, editor replies, retry, update delivery and offline plugin behavior |
+| `package-*` | Build, unpack and verify the manifest, executable and ad hoc signature of each of the four plugins |
+| `panel-recovery` | Recover an offscreen panel, keep the input and selection, handle the double Command gesture and stay closed after dismissal |
+| `stress` | 10,000 local command updates, 625 watcher cycles, dispatch latency, CPU, memory and file descriptors |
 
-`Tests/translations.sh` also runs local CLI fixtures for provider switching, prompt delivery, large responses, failures, timeout, cancellation, migration and independent combinations of AI and translation services.
+The suite uses local fixtures for service requests, CLI programs and messaging. Destructive system actions are intercepted. Some OS integrations such as window lookup and recent files are tested at the command or preview level. Run `Tests/stress.sh --leaks` separately for the macOS allocation report.
 
-Run `Tests/stress.sh` separately to time 10,000 local command updates in an optimized test process. It checks dispatch latency, process CPU time, memory footprint, open descriptors and the lifetime of 625 file watchers. This measures local dispatch, excluding live services and window drawing. Use `Tests/stress.sh --leaks` for the raw macOS allocation report. The tool may also report framework allocations at process exit.
+### Live Chrome check
+
+Run `osascript Tests/IncognitoLive.applescript` separately with Chrome and the installed Spark running, an empty closed search panel, and another app in front. This sends the literal query `test` to Google in a new Chrome Incognito window. It needs Accessibility and Automation permissions. Leave the keyboard and mouse idle during the ten-second observation. The check verifies the new window, URL, page title, Spark process and foreground app. It closes the matching test window on success and leaves it open if desktop input interrupts the test.

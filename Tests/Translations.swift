@@ -13,6 +13,11 @@ private final class MockTranslations: URLProtocol {
             let code = params.first { $0.name == "tl" }!.value!
             body = "[[[\"Google \(code)\",\"input\"],[\"!\",\"\"]]]"
         case "generativelanguage.googleapis.com":
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer gemini-fake" {
+                precondition(request.httpMethod == "POST")
+                body = #"{"choices":[{"message":{"content":"Gemini AI"}}]}"#
+                break
+            }
             precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer translation-key")
             body = #"{"choices":[{"message":{"content":"Gemini result"}}]}"#
         case "example.invalid":
@@ -29,7 +34,9 @@ private final class MockTranslations: URLProtocol {
 
 @main
 enum TranslationChecks {
+    static let clipboard = NSPasteboard.withUniqueName()
     @MainActor static func main() async throws {
+        defer { clipboard.releaseGlobally() }
         NSApplication.shared.setActivationPolicy(.accessory)
         let host = AppDelegate()
         let config = URLSessionConfiguration.ephemeral

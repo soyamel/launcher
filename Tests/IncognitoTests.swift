@@ -1,5 +1,12 @@
 
+private var searches: [String] = []
+
 extension AppDelegate {
+    private func openIncognitoSearch(_ query: String) {
+        precondition(!panel.isVisible)
+        searches.append(query)
+    }
+
     func checkSearchCommands() {
         buildPanel()
         let term = "C++ 中文 & #1? \"quote\" % \\"
@@ -33,6 +40,32 @@ extension AppDelegate {
             print("PASS: Chrome AppleScript compilation")
         }
         print("PASS: gg, ggi, slash aliases, help, mode guard and keyword encoding")
+
+        panel.alphaValue = 0
+        let prefixes = ["ggi", "/ggi", "GGI"]
+        for index in 0..<40 {
+            let prefix = prefixes[index % prefixes.count]
+            panel.orderFront(nil)
+            previousApp = .current
+            field.stringValue = prefix + " test"
+            update(query: field.stringValue)
+            precondition(table.numberOfRows == 1)
+            precondition(control(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
+            precondition(!panel.isVisible && previousApp == nil)
+            precondition(field.stringValue.isEmpty && lastQuery.isEmpty && items.isEmpty)
+            precondition(table.numberOfRows == 0)
+            precondition(tableView(table, viewFor: table.tableColumns.first, row: 0) == nil)
+            let deadline = Date().addingTimeInterval(1)
+            while searches.isEmpty && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            precondition(searches == ["test"])
+            searches.removeAll()
+        }
+        // Let the dispatcher's 500 ms fallback elapse without an activation event.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.75))
+        precondition(!panel.isVisible && previousApp == nil && searches.isEmpty)
+        print("PASS: 40 ggi Returns clear the query and cached rows before opening Chrome")
     }
 }
 

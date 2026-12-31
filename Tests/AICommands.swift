@@ -18,6 +18,9 @@ enum AICommandChecks {
         esac
         input=$(cat)
         case "$input" in
+          *first-marker*second-marker*|*second-marker*first-marker*) exit 15 ;;
+          *first-marker*|*second-marker*) echo "$PWD" ;;
+          *解释用户选中的文本*selection-fixture*) echo "$name explanation" ;;
           *gemini-fake*|*custom-fake*) exit 11 ;;
           *timeout*) exec sleep 8 ;;
           *signed-out*)
@@ -95,6 +98,22 @@ enum AICommandChecks {
             let response = try await host.aiCompletion(cfg, system: instructions, prompt: "layout")
             let layout = try LayoutAI.result(text: response)
             precondition(layout.name == "demo")
+            let first = try await host.aiCompletion(cfg, system: "session", prompt: "first-marker")
+            let second = try await host.aiCompletion(cfg, system: "session", prompt: "second-marker")
+            precondition(first != second)
+            for path in [first, second] {
+                precondition(URL(fileURLWithPath: path).lastPathComponent.hasPrefix("Spark-AI-"))
+                precondition(!FileManager.default.fileExists(atPath: path))
+            }
+            host.copyToClipboard("selection-fixture")
+            host.explainSelection()
+            let expected = option.rawValue + " explanation"
+            for _ in 0..<300 where host.explainTextView?.string != expected {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            precondition(host.explainTextView?.string == expected)
+            host.explainWindow?.orderOut(nil)
+            print("PASS: \(option.title) starts fresh, removes working folders, explains selection and generates layout")
             do {
                 _ = try await host.aiCompletion(cfg, system: "test", prompt: "signed-out")
                 fatalError("Accepted unauthenticated response")
@@ -129,6 +148,9 @@ enum AICommandChecks {
             _ = try await host.aiCompletion(cfg, system: "test", prompt: "missing")
             fatalError("Fell back to HTTP or auto-discovery")
         } catch { precondition(error.localizedDescription.contains("找不到")) }
+        cfg.ai.claude.path = file.path
+        try host.saveConfig(cfg)
+        editor.load(cfg)
         select(.gemini)
         precondition(cfg.translation.provider == .codex)
         precondition(cfg.translation.connections?.claude.model == "tr-test-claude")
@@ -147,6 +169,29 @@ enum AICommandChecks {
         host.update(query: "tr hello")
         await host.translateTask?.value
         precondition(host.items[0].title == "Google fr!")
+        for provider in AIProvider.allCases {
+            select(provider)
+            for service in TranslationSettings.Provider.allCases {
+                translation(service)
+                host.update(query: "tr hello")
+                if service != .google { host.activateSelected() }
+                await host.translateTask?.value
+                let translated: String
+                switch service {
+                case .google: translated = "Google fr!"
+                case .gemini: translated = "Gemini result"
+                case .custom: translated = "Custom result"
+                case .codex, .claude: translated = service.rawValue + " translation"
+                }
+                precondition(host.items.first?.title == translated, service.title)
+                let answer = try await host.aiCompletion(host.loadConfig(), system: "only-for-ai", prompt: "secret")
+                precondition(answer == (provider == .gemini ? "Gemini AI" : provider.rawValue + " ok"))
+                print("PASS: ai \(provider.title) + tr \(service.title)")
+            }
+        }
+        select(.gemini)
+        translation(.google)
+        precondition(host.loadAIHistory().map(\.result) == ["claude ok", "codex ok"])
         print("PASS: CLI picker, stdin, both providers, independent translation services, layout, large I/O, timeout, cancellation, no HTTP fallback and restored defaults")
     }
 }

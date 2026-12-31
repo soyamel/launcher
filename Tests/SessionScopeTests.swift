@@ -1,11 +1,54 @@
 
 @main
 struct ScopeTests {
+    @MainActor static func checkKeys(in folder: URL) throws {
+        let file = folder.appendingPathComponent("keys.json")
+        let bindings = SessionBindings(url: file)
+        let contexts: [SessionCommand.Context] = [.board, .editor, .list, .reader]
+        let special: [String: UInt16] = ["esc": 53, "tab": 48, "return": 36, "backspace": 51]
+        let defaults = SessionCommand.defaults
+        precondition(Set(defaults.map(\.id)).count == defaults.count)
+        for binding in defaults {
+            if binding.chord == "gd" {
+                precondition(bindings.usesPreviewSequence)
+                continue
+            }
+            let parts = binding.chord.components(separatedBy: "+")
+            let key = parts.last!
+            var flags: NSEvent.ModifierFlags = []
+            if parts.contains("cmd") { flags.insert(.command) }
+            if parts.contains("shift") { flags.insert(.shift) }
+            if parts.contains("opt") { flags.insert(.option) }
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: 0, context: nil, characters: key, charactersIgnoringModifiers: key,
+                isARepeat: false, keyCode: special[key] ?? 0)!
+            for context in contexts {
+                let matches = defaults.filter { $0.chord == binding.chord && $0.contexts.contains(context) }
+                precondition(matches.count <= 1)
+                precondition(bindings.command(for: event, in: context) == matches.first?.command, binding.id)
+            }
+        }
+        for (direction, targets) in [(SessionCommand.Direction.left, [-1,0,-1,2]),
+                                     (.right, [1,-1,3,-1]), (.up, [-1,-1,0,1]), (.down, [2,3,-1,-1])] {
+            precondition(bindings.movement(for: "cmd+shift+" + direction.rawValue) == direction)
+            precondition((0..<4).map { direction.destination(from: $0) ?? -1 } == targets)
+        }
+        try Data(#"{"latest":"g"}"#.utf8).write(to: file)
+        precondition(!SessionBindings(url: file).usesPreviewSequence)
+        for invalid in [#"{"latest":"i"}"#, #"{"reply":""}"#, "{"] {
+            try Data(invalid.utf8).write(to: file)
+            let fallback = SessionBindings(url: file)
+            precondition(fallback.label("latest") == "R" && fallback.label("reply") == "TAB")
+        }
+        print("PASS: \(defaults.count) session bindings, four contexts, grid edges and custom key conflicts")
+    }
+
     @MainActor static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = AppDelegate()
         let folder = URL(fileURLWithPath: CommandLine.arguments[1])
+        try checkKeys(in: folder)
         let codex = try SessionPlugin(folder: folder.appendingPathComponent("Codex.launcherplugin"))
         let claude = try SessionPlugin(folder: folder.appendingPathComponent("Claude.launcherplugin"))
         let defaults = UserDefaults.standard
@@ -86,6 +129,8 @@ struct ScopeTests {
         precondition(delegate.board.live.keys.compactMap { $0?.provider } == [codex.key])
         enter("ss p 1 2")
         precondition(delegate.board.live.keys.compactMap { $0?.provider } == [codex.key, claude.key])
+        enter("ss pre")
+        precondition(delegate.previewCommand && !delegate.previewingLatest)
         enter("ss pp")
         try await waitForResults()
         precondition(delegate.board.live.keys.compactMap { $0?.provider } == [codex.key])

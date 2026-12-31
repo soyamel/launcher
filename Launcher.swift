@@ -2574,10 +2574,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             } else {
                 items = [Item(title: "Google 无痕搜索：\(keywords)", subtitle: "回车在 Chrome 无痕窗口中搜索",
                               opensApp: true) { [weak self] in
-                    self?.field.stringValue = ""
-                    self?.lastQuery = ""
-                    self?.items = []
-                    DispatchQueue.main.async { self?.openIncognitoSearch(keywords) }
+                    guard let self else { return }
+                    DispatchQueue.main.async { [weak self] in self?.openIncognitoSearch(keywords) }
+                    // Forget the private query and invalidate cached rows before the panel closes.
+                    self.field.stringValue = ""
+                    self.lastQuery = ""
+                    self.items = []
+                    self.table.reloadData()
                 }]
             }
             reload()
@@ -3384,6 +3387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard items.indices.contains(row) else { return nil }
         let id = NSUserInterfaceItemIdentifier("cell")
         var cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView
         if cell == nil {

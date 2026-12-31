@@ -27,6 +27,17 @@ private enum Probe {
         NSAppleScript(source: "return \"1\\t1\\tLocal Tab\\thttps://example.org/\"")
     }
     static var action = ""
+    static var raised = false, main = false
+    static let windows = [(app: NSRunningApplication.current, window: AXUIElementCreateApplication(getpid()),
+                           title: "Local Fixture Window")]
+    static let files = [(name: "Fixture Document.txt", path: "/tmp/Fixture Document.txt")]
+    static func record(_ verb: String, _ app: NSRunningApplication) {
+        action = verb + " " + String(app.processIdentifier)
+    }
+    struct Screen { let frame: CGRect }
+    static let screens = [Screen(frame: CGRect(x: 0, y: 0, width: 1200, height: 900)),
+                          Screen(frame: CGRect(x: -800, y: 100, width: 800, height: 600))]
+    static func warp(_ point: CGPoint) { action = "warp \(Int(point.x)) \(Int(point.y))" }
     static let clipboard = NSPasteboard.withUniqueName()
     static var copied: String? { clipboard.string(forType: .string) }
     static func open(_ url: URL) { action = url.absoluteString }
@@ -66,6 +77,7 @@ extension AppDelegate {
         enter(text)
         activateSelected()
         precondition(Probe.action == expected, "Action mismatch for \(text)")
+        print("PASS: \(text)")
     }
 
     private func checkSearch() throws {
@@ -147,7 +159,19 @@ extension AppDelegate {
             precondition(Probe.action.contains("index of window 2 to 3"))
         }
         try write("Code/User/globalStorage/storage.json", #"{"profileAssociations":{"workspaces":{"file:///tmp/Test%20Project":{}}}}"#)
-        for cmd in ["vc", "/vc"] { precondition(enter(cmd + " tpr").title == "Test Project") }
+        for cmd in ["vc", "/vc"] {
+            precondition(enter(cmd + " tpr").title == "Test Project")
+            run(cmd + " tpr", "-a Visual Studio Code /tmp/Test Project")
+        }
+        for cmd in ["wi", "/wi"] {
+            Probe.raised = false
+            Probe.main = false
+            run(cmd + " lfw", "Local Fixture Window")
+            precondition(Probe.raised && Probe.main)
+        }
+        for cmd in ["rf", "/rf"] {
+            run(cmd + " fdoc", "file:///tmp/Fixture%20Document.txt")
+        }
         for cmd in ["wi", "/wi", "rf", "/rf", "hide", "quit", "restart", "RESTART"] {
             let row = enter(cmd + " qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
             precondition(row.title.hasPrefix("没"), cmd)
@@ -163,8 +187,16 @@ extension AppDelegate {
         }), let name = app.localizedName {
             previousApp = app
             precondition(enter("restart  ").title == "Restart " + name)
+            activateSelected()
+            precondition(Probe.action == "restart " + String(app.processIdentifier))
             previousApp = nil
             precondition(enter("RESTART  " + name).title == "Restart " + name)
+        }
+        for verb in ["hide", "quit"] {
+            let row = enter(verb + " ")
+            if row.title.hasPrefix("没有匹配") { continue }
+            activateSelected()
+            precondition(Probe.action.hasPrefix(verb + " "))
         }
         print("PASS: command boundaries, app search, help, quicklinks, URL, bm, bt, vc, wi, rf, hide, quit, restart")
     }
@@ -202,6 +234,8 @@ extension AppDelegate {
         run("po ", "portal0")
         run("/po 2", "portal2")
         precondition(enter("mp ").title.contains("下一块") && enter("/mp 2").title.contains("第 2 块"))
+        run("mp 1", "warp 600 450")
+        run("/mp 2", "warp -400 500")
         try JSONEncoder().encode([LayoutTemplate.example]).write(to: URL(fileURLWithPath: dataPath("layouts.json")))
         run("lo DEV", "dev")
         run("/lo de", "dev")
@@ -210,6 +244,17 @@ extension AppDelegate {
         precondition(enter("coffee 30").subtitle == "caffeinate -dim -t 1800")
         for arg in ["0","inf"] { precondition(enter("coffee " + arg).subtitle == "caffeinate -dim") }
         for arg in ["off","stop"] { precondition(enter("coffee " + arg).title == "Coffee 关") }
+        for arg in ["30", "inf"] {
+            enter("coffee " + arg)
+            activateSelected()
+            let process = coffeeProcess!
+            precondition(process.isRunning && (coffeeUntil == nil) == (arg == "inf"))
+            precondition(process.arguments == (arg == "inf" ? ["-dim"] : ["-dim", "-t", "1800"]))
+            enter("coffee off")
+            activateSelected()
+            process.waitUntilExit()
+            precondition(coffeeProcess == nil && coffeeUntil == nil)
+        }
         for arg in ["-1","oops",String(Int.max)] { precondition(enter("coffee " + arg).title.contains("off")) }
         for arg in ["0","-1","65536","abc",String(Int.max)] { precondition(enter("port " + arg).title == "port + 端口号") }
         precondition(enter("port 1234").subtitle == "空闲")
@@ -353,6 +398,18 @@ extension AppDelegate {
             precondition(configTabs?.selectedTabViewItem?.identifier as? String == tab, text)
             precondition(configTabs?.numberOfTabViewItems == 6)
         }
+        let tabs = configTabs!
+        for tab in ["ai", "translation", "apps", "layouts", "plugins", "theme"] {
+            tabs.selectTabViewItem(withIdentifier: tab)
+            precondition(tabs.selectedTabViewItem?.identifier as? String == tab, tab)
+        }
+        let picker = configThemePicker!
+        for theme in SparkTheme.allCases {
+            picker.selectedTheme = theme
+            picker.sendAction(picker.action, to: picker.target)
+            precondition(SparkTheme.current == theme && loadConfig().theme == theme)
+        }
+        print("PASS: all \(SparkTheme.allCases.count) themes apply and persist in the test profile")
         configWindow?.orderOut(nil)
         print("PASS: config fallback, AI generation, stale results, history, copy, six settings tabs")
     }
