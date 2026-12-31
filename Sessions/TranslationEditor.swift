@@ -16,6 +16,14 @@ final class TranslationEditor: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     private let status = NSTextField(wrappingLabelWithString: "")
     private var headings = [NSTextField]()
     private var customFields = [NSView]()
+    private let geminiModel = NSTextField()
+    private let geminiKey = NSSecureTextField()
+    private var geminiFields = [NSView]()
+    private let cliPath = NSTextField()
+    private let cliModel = NSTextField()
+    private var cliFields = [NSView]()
+    private var connections = TranslationSettings.Connections()
+    private var displayedProvider = TranslationSettings.Provider.google
     private var guide = [NSView]()
     private let example = NSTextField(labelWithString: "")
     private var provider: TranslationSettings.Provider { TranslationSettings.Provider.allCases[service.indexOfSelectedItem] }
@@ -71,6 +79,18 @@ final class TranslationEditor: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         input(key, "独立密钥", "API Key", 220, 139, 203)
         customFields = [addressLabel, endpoint, modelLabel, model, keyLabel, key]
 
+        let geminiModelLabel = label("翻译模型 ID", 14, 222, 194)
+        let geminiKeyLabel = label("翻译专用 API Key", 220, 222, 204)
+        input(geminiModel, "Gemini 翻译模型", "Gemini 模型 ID", 14, 193, 194)
+        input(geminiKey, "Gemini 翻译密钥", "Gemini API Key", 220, 193, 203)
+        geminiFields = [geminiModelLabel, geminiModel, geminiKeyLabel, geminiKey]
+
+        let pathLabel = label("可执行文件路径 · 留空自动查找", 14, 222, 410)
+        input(cliPath, "翻译命令路径", "", 14, 193, 409)
+        let cliLabel = label("翻译模型 ID · 留空使用命令行默认模型", 14, 168, 410)
+        input(cliModel, "命令行翻译模型", "可选", 14, 139, 409)
+        cliFields = [pathLabel, cliPath, cliLabel, cliModel]
+
         place(promptLabel, 14, 111, 410, 18)
         place(promptScroll, 14, 53, 409, 54)
         promptScroll.hasVerticalScroller = true
@@ -117,13 +137,28 @@ final class TranslationEditor: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         model.stringValue = settings.model
         endpoint.stringValue = settings.endpoint
         key.stringValue = settings.apiKey
+        connections = settings.connections ?? .init()
+        geminiKey.stringValue = connections.geminiKey
+        geminiModel.stringValue = connections.geminiModel
         instructions.string = settings.prompt
         updateFields()
     }
 
+    private func captureCLI() {
+        let options = CLIOptions(path: cliPath.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                                 model: cliModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        switch displayedProvider {
+        case .codex: connections.codex = options
+        case .claude: connections.claude = options
+        default: break
+        }
+    }
+
     private func updateFields() {
+        displayedProvider = provider
         let custom = provider == .custom
         let google = provider == .google
+        let cli = provider == .codex || provider == .claude
         let manual = language.indexOfSelectedItem == TranslationSettings.languages.count
         code.isHidden = !manual
         language.setFrameSize(NSSize(width: manual ? 185 : 319, height: 30))
@@ -131,22 +166,32 @@ final class TranslationEditor: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             (selectedCode == "auto" ? "原文含汉字时译成英文，其他文字译成简体中文。" : "自动识别原文语言，始终译成\(TranslationSettings.label(selectedCode))。")
         switch provider {
         case .google:
-            serviceHint.stringValue = "无需密钥。暂停输入 0.25 秒后，自动将原文发给 Google 翻译。"
+            serviceHint.stringValue = "暂停输入 0.25 秒后自动发送给 Google，与 AI 页的选择无关。"
         case .gemini:
-            serviceHint.stringValue = "沿用 AI 页的密钥和模型。按回车才发送原文，会使用 Gemini 额度。"
+            serviceHint.stringValue = "按回车发送给 Gemini。下方密钥和模型只用于翻译。"
         case .custom:
             serviceHint.stringValue = "按回车将原文发送到下方的 OpenAI 兼容接口，独立于 AI 页。"
+        case .codex, .claude:
+            let command = AICommand(provider: provider == .codex ? .codex : .claude, options: CLIOptions())
+            let options = provider == .codex ? connections.codex : connections.claude
+            cliPath.stringValue = options.path
+            cliPath.placeholderString = command.executable?.path ?? "未找到命令，请填写完整路径"
+            cliPath.toolTip = cliPath.placeholderString
+            cliModel.stringValue = options.model
+            serviceHint.stringValue = "回车翻译。如需登录，在 Terminal 运行 \(command.loginCommand)。"
         }
         customFields.forEach { $0.isHidden = !custom }
+        geminiFields.forEach { $0.isHidden = provider != .gemini }
+        cliFields.forEach { $0.isHidden = !cli }
         guide.forEach { $0.isHidden = !google }
         example.stringValue = selectedCode == "auto" ? "tr Good morning  →  早上好" : "tr + 空格 + 要翻译的文字"
         promptLabel.isHidden = google
         promptScroll.isHidden = google
-        promptLabel.frame.origin.y = custom ? 111 : 219
-        promptScroll.setFrameSize(NSSize(width: 409, height: custom ? 54 : 162))
+        promptLabel.frame.origin.y = provider == .gemini ? 165 : 111
+        promptScroll.setFrameSize(NSSize(width: 409, height: provider == .gemini ? 108 : 54))
         instructions.minSize = NSSize(width: 0, height: promptScroll.contentSize.height)
         instructions.sizeToFit()
-        message(custom ? "保存后生效 · 密钥存放在本机 config.json。" : "保存后生效 · 仅影响 tr 翻译命令。")
+        message(custom || provider == .gemini ? "保存后生效 · 密钥保存在本机 config.json。" : "保存后生效 · 仅影响 tr 翻译命令。")
     }
 
     private func message(_ text: String, error: Bool = false) {
@@ -156,6 +201,7 @@ final class TranslationEditor: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     }
 
     @objc private func changed() {
+        captureCLI()
         updateFields()
         message(provider == .custom ? "尚未保存 · 密钥存放在本机 config.json。" : "更改尚未保存。")
     }
@@ -173,17 +219,17 @@ final class TranslationEditor: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
     @objc private func saveSettings() {
         guard let host else { return }
-        var cfg = host.loadConfig()
+        captureCLI()
+        connections.geminiModel = geminiModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        connections.geminiKey = geminiKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let settings = TranslationSettings(provider: provider, target: selectedCode,
             endpoint: endpoint.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             model: model.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             apiKey: key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            prompt: instructions.string)
+            prompt: instructions.string, connections: connections)
         do {
             try settings.validate()
-            if provider == .gemini && (cfg.apiKey.isEmpty || cfg.model.isEmpty) {
-                throw TranslationError("请先在 AI 页填写 Gemini 密钥和模型。")
-            }
+            var cfg = try host.readConfig()
             cfg.translation = settings
             try host.saveConfig(cfg)
             host.translateTask?.cancel()

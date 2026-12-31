@@ -184,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     private var commandTap = CommandTap()
     var translateCache: [String: String] = [:]
     var translationProfile: TranslationSettings?
+    var aiSession: URLSession = .shared
     var chromeTabsApp: NSRunningApplication?
     var chromeTabsCache: [(win: Int, tab: Int, title: String, url: String)] = []
     var chromeTabsCacheAt: Date?
@@ -835,6 +836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     // MARK: - Config & AI small functions
     struct SparkConfig: Codable {
+        var ai = AIService()
         var apiKey = ""
         var model = "gemini-3.5-flash-lite"
         var systemPrompt = "You are a small helper. Output only the requested code or text, no explanation, no markdown fences."
@@ -843,24 +845,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                                     "/System/Library/CoreServices"]
         var theme: SparkTheme = .gruvbox
         var translation = TranslationSettings()
-        enum CodingKeys: String, CodingKey { case apiKey, model, systemPrompt, appFolders, theme, translation }
+        enum CodingKeys: String, CodingKey { case ai, apiKey, model, systemPrompt, appFolders, theme, translation }
         init() {}
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             theme = (try? c.decode(SparkTheme.self, forKey: .theme)) ?? .gruvbox
-            translation = (try? c.decode(TranslationSettings.self, forKey: .translation)) ?? TranslationSettings()
+            ai = try c.decodeIfPresent(AIService.self, forKey: .ai) ?? AIService()
             apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
             model = try c.decodeIfPresent(String.self, forKey: .model) ?? "gemini-3.5-flash-lite"
+            let stored = try c.decodeIfPresent(TranslationSettings.self, forKey: .translation)
+            translation = stored ?? TranslationSettings()
+            if stored?.connections == nil {
+                // Preserve the effective route on upgrade, especially when the old CLI
+                // override masked a saved Google service that sends text as you type.
+                var connections = TranslationSettings.Connections()
+                if translation.provider == .gemini {
+                    connections.geminiKey = apiKey
+                    connections.geminiModel = model
+                }
+                if let command = ai.command {
+                    translation.provider = command.provider == .codex ? .codex : .claude
+                    if command.provider == .codex { connections.codex = command.options }
+                    else { connections.claude = command.options }
+                }
+                translation.connections = connections
+            }
             systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? systemPrompt
             appFolders = try c.decodeIfPresent([String].self, forKey: .appFolders) ?? appFolders
         }
     }
-    func loadConfig() -> SparkConfig {
-        let path = dataPath("config.json")
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           let cfg = try? JSONDecoder().decode(SparkConfig.self, from: data) { return cfg }
-        return SparkConfig()
+    func readConfig() throws -> SparkConfig {
+        let url = URL(fileURLWithPath: dataPath("config.json"))
+        do { return try JSONDecoder().decode(SparkConfig.self, from: Data(contentsOf: url)) }
+        catch CocoaError.fileReadNoSuchFile { return SparkConfig() }
     }
+    func loadConfig() -> SparkConfig { (try? readConfig()) ?? SparkConfig() }
     func saveConfig(_ cfg: SparkConfig) throws {
         let url = URL(fileURLWithPath: dataPath("config.json"))
         try JSONEncoder().encode(cfg).write(to: url, options: .atomic)
@@ -868,9 +887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var configThemePicker: ThemePicker?
     var configWindow: NSWindow?
     private var configPresentation = UUID()
-    var configKeyField: NSTextField?
-    var configModelField: NSTextField?
-    var configPromptView: NSTextView?
+    private var aiEditor: AIEditor?
     var configFoldersView: NSTextView?
     private var layoutEditor: LayoutEditor?
     private var translationEditor: TranslationEditor?
@@ -961,7 +978,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             win.isReleasedWhenClosed = false
             let tabs = NSTabView(frame: NSRect(x: 12, y: 12, width: 456, height: 416))
             let aiTab = NSTabViewItem(identifier: "ai"); aiTab.label = "AI"
-            let aiView = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 380))
+            let aiView = AIEditor(host: self)
+            aiEditor = aiView
             aiTab.view = aiView; tabs.addTabViewItem(aiTab)
             let translationTab = NSTabViewItem(identifier: "translation")
             translationTab.label = "翻译"
@@ -978,35 +996,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             configTabs = tabs
             addPluginsTab(to: tabs)
             addThemeTab(to: tabs)
-            func label(_ text: String, _ y: CGFloat) {
-                let l = NSTextField(labelWithString: text)
-                l.frame = NSRect(x: 12, y: y, width: 416, height: 18)
-                l.font = NSFont.systemFont(ofSize: 12)
-                aiView.addSubview(l)
-            }
-            func field(_ y: CGFloat, secure: Bool) -> NSTextField {
-                let f: NSTextField = secure ? NSSecureTextField() : NSTextField()
-                f.frame = NSRect(x: 12, y: y, width: 416, height: 32)
-                f.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
-                f.isBordered = false; f.drawsBackground = true
-                f.delegate = self
-                aiView.addSubview(f)
-                return f
-            }
-            label("Gemini API Key · 用于 AI 生成、解释、布局及可选的 Gemini 翻译", 345)
-            configKeyField = field(310, secure: true)
-            label("模型 ID · 上述功能共用的 Gemini 模型", 275)
-            configModelField = field(240, secure: false)
-            label("系统提示词 · 控制 ai 命令的回答方式，翻译偏好请在「翻译」页设置", 205)
-            let pscroll = NSScrollView(frame: NSRect(x: 12, y: 90, width: 416, height: 105))
-            let ptv = NSTextView(frame: pscroll.bounds)
-            ptv.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-            ptv.delegate = self
-            pscroll.documentView = ptv
-            pscroll.hasVerticalScroller = true
-            aiView.addSubview(pscroll)
-            configPromptView = ptv
-            label("此页自动保存。密钥保存在本机配置文件中。", 60)
             let fl = NSTextField(labelWithString: "App folders, one per line")
             fl.frame = NSRect(x: 12, y: 345, width: 416, height: 18)
             fl.font = NSFont.systemFont(ofSize: 12)
@@ -1033,9 +1022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         refreshPlugins()
         configThemePicker?.selectedTheme = cfg.theme
         if showTheme { configTabs?.selectTabViewItem(withIdentifier: "theme") }
-        configKeyField?.stringValue = cfg.apiKey
-        configModelField?.stringValue = cfg.model
-        configPromptView?.string = cfg.systemPrompt
+        aiEditor?.load(cfg)
         configFoldersView?.string = cfg.appFolders.joined(separator: "\n")
         layoutEditor?.refresh()
         if configWindow?.isVisible != true { translationEditor?.load(cfg.translation) }
@@ -1076,13 +1063,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     func persistConfig() {
         var cfg = loadConfig()
-        cfg.apiKey = configKeyField?.stringValue ?? cfg.apiKey
-        cfg.model = configModelField?.stringValue ?? cfg.model
-        cfg.systemPrompt = configPromptView?.string ?? cfg.systemPrompt
         if let folders = configFoldersView?.string {
             cfg.appFolders = folders.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         }
         try? saveConfig(cfg)
+    }
+    func aiServiceChanged() {
+        aiRequestID = UUID()
+        aiResult = ""
+        aiLoading = false
     }
     var aiResult: String = ""
     var aiLoading = false
@@ -1144,8 +1133,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     static let geminiURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")!
 
-    func aiRequest(_ cfg: SparkConfig, system: String, prompt: String) -> URLRequest {
-        chatRequest(url: Self.geminiURL, key: cfg.apiKey, model: cfg.model, system: system, prompt: prompt)
+    func aiCompletion(_ cfg: SparkConfig, system: String, prompt: String) async throws -> String {
+        guard cfg.ai == loadConfig().ai else { throw AIError("AI 服务已切换，请重新提交。") }
+        if let command = cfg.ai.command {
+            return try await command.run(system: system, prompt: prompt)
+        }
+        guard !cfg.apiKey.isEmpty, !cfg.model.isEmpty else { throw AIError("请在 cfg → AI 填写 Gemini API key 和模型。") }
+        let request = chatRequest(url: Self.geminiURL, key: cfg.apiKey, model: cfg.model, system: system, prompt: prompt)
+        let (data, response) = try await aiSession.data(for: request)
+        return try AIResponse.content(data: data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
     func chatRequest(url: URL, key: String, model: String, system: String, prompt: String) -> URLRequest {
@@ -1160,47 +1156,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         return req
     }
 
+    func aiFailure(_ error: Error, subtitle: String, retry: @escaping () -> Void) -> Item {
+        if (error as? AIError)?.needsLogin == true {
+            return Item(title: error.localizedDescription, subtitle: "回车打开 Terminal · 请在终端完成验证", opensApp: true) {
+                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
+            }
+        }
+        return Item(title: error.localizedDescription, subtitle: subtitle, keepsPanelOpen: true, action: retry)
+    }
+
     func runAI(prompt: String) {
         let cfg = loadConfig()
-        guard !cfg.apiKey.isEmpty else {
-            items = [Item(title: "先 cfg 填 API key", subtitle: "AI", keepsPanelOpen: true, action: {})]
-            reload()
-            return
-        }
         let requestID = UUID(), epoch = aiHistoryEpoch
         aiRequestID = requestID
         aiPrompt = prompt
         aiLoading = true; aiResult = "生成中…"
-        items = [Item(title: "生成中…", subtitle: "AI 正在生成", keepsPanelOpen: true, action: {})]
+        items = [Item(title: "生成中…", subtitle: cfg.ai.provider.title, keepsPanelOpen: true, action: {})]
         reload()
-        let req = aiRequest(cfg, system: cfg.systemPrompt, prompt: prompt)
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            var text = "生成失败"
-            if let data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let choices = obj["choices"] as? [[String: Any]],
-               let msg = choices.first?["message"] as? [String: Any],
-               let content = msg["content"] as? String { text = content }
-            DispatchQueue.main.async {
-                guard let self, self.aiHistoryEpoch == epoch else { return }
-                if text != "生成失败" {
-                    var hist = self.loadAIHistory()
-                    hist.insert(AIEntry(prompt: prompt, result: text,
-                                        at: Date().timeIntervalSince1970), at: 0)
-                    self.saveAIHistory(hist)
-                }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let text = try await aiCompletion(cfg, system: cfg.systemPrompt, prompt: prompt)
+                guard aiHistoryEpoch == epoch else { return }
+                var hist = loadAIHistory()
+                hist.insert(AIEntry(prompt: prompt, result: text, at: Date().timeIntervalSince1970), at: 0)
+                saveAIHistory(hist)
                 // Keep background answers in history without taking over a newer command.
-                guard self.aiRequestID == requestID else { return }
-                self.aiLoading = false
-                self.aiResult = text
-                guard !self.snippetMode, self.lastQuery == "ai " + prompt || self.lastQuery == "/ai " + prompt else { return }
-                self.items = [Item(title: String(text.prefix(80)).replacingOccurrences(of: "\n", with: " "),
-                                    subtitle: "回车复制结果", preview: text) { [weak self] in
-                    self?.copyToClipboard(text)
+                guard aiRequestID == requestID else { return }
+                aiLoading = false
+                aiResult = text
+                guard !snippetMode, lastQuery == "ai " + prompt || lastQuery == "/ai " + prompt else { return }
+                items = [Item(title: String(text.prefix(80)).replacingOccurrences(of: "\n", with: " "),
+                              subtitle: "回车复制结果", preview: text) { [weak self] in self?.copyToClipboard(text) }]
+            } catch {
+                guard aiHistoryEpoch == epoch, aiRequestID == requestID else { return }
+                aiLoading = false
+                aiResult = ""
+                guard !snippetMode, lastQuery == "ai " + prompt || lastQuery == "/ai " + prompt else { return }
+                items = [aiFailure(error, subtitle: "\(cfg.ai.provider.title) · 回车重试 · cfg 修改设置") { [weak self] in
+                    self?.runAI(prompt: prompt)
                 }]
-                self.reload()
             }
-        }.resume()
+            reload()
+        }
     }
     // MARK: - Snippet mode (separate interface, same app; F2)
     var snippetMode = false
@@ -1382,30 +1380,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             self.explainWindow?.center()
             self.explainWindow?.makeKeyAndOrderFront(nil)
             let cfg = self.loadConfig()
-            guard !cfg.apiKey.isEmpty else {
-                self.explainTextView?.string = "先在 Spark 输入 cfg 填 API key"
-                return
+            let system = "解释用户选中的文本。用中文，简洁。英文就翻译并解释，报错就说原因和修法，代码就讲原理。"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let out: String
+                do { out = try await aiCompletion(cfg, system: system, prompt: text) }
+                catch { out = error.localizedDescription }
+                guard explanationID == requestID else { return }
+                explainTextView?.string = out
             }
-            var req = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")!)
-            req.httpMethod = "POST"
-            req.setValue("Bearer " + cfg.apiKey, forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let body: [String: Any] = ["model": cfg.model, "messages": [
-                ["role": "system", "content": "解释用户选中的文本。用中文，简洁。英文就翻译并解释，报错就说原因和修法，代码就讲原理。"],
-                ["role": "user", "content": text]]]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-            URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-                var out = "解释失败"
-                if let data,
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let choices = obj["choices"] as? [[String: Any]],
-                   let msg = choices.first?["message"] as? [String: Any],
-                   let content = msg["content"] as? String { out = content }
-                DispatchQueue.main.async {
-                    guard let self, self.explanationID == requestID else { return }
-                    self.explainTextView?.string = out
-                }
-            }.resume()
         }
     }
     func captureSelectionAsSnippet() {
@@ -1583,7 +1566,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     func controlTextDidChange(_ obj: Notification) {
         if (obj.object as? NSTextField) === snippetTitleField { persistSnippetEditor(); return }
-        if (obj.object as? NSTextField) === configKeyField || (obj.object as? NSTextField) === configModelField { persistConfig(); return }
         update(query: field.stringValue)
     }
     func textDidChange(_ notification: Notification) {
@@ -2179,7 +2161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if q.hasPrefix("ai ") || q.hasPrefix("/ai ") {
             let prompt = String(q.dropFirst(q.hasPrefix("/ai ") ? 4 : 3))
             if (aiResult.isEmpty && !aiLoading) || prompt != aiPrompt {
-                items = [Item(title: "AI 生成: " + prompt, subtitle: "回车生成", keepsPanelOpen: true) { [weak self] in self?.runAI(prompt: prompt) }]
+                items = [Item(title: "AI 生成: " + prompt, subtitle: "\(loadConfig().ai.provider.title) · 回车生成", keepsPanelOpen: true) { [weak self] in self?.runAI(prompt: prompt) }]
             } else if aiLoading {
                 items = [Item(title: "生成中…", subtitle: "AI 正在生成", keepsPanelOpen: true, action: {})]
             } else {

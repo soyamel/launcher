@@ -18,7 +18,6 @@ sed -E -e '/^@main/,$d' \
     -e 's/NSAppleScript\(source: jump\)\?.executeAndReturnError\(nil\)/Probe.action = jump/' \
     -e 's@"/usr/sbin/lsof"@CommandLine.arguments[1] + "/lsof"@' \
     -e 's/kill\(pidInt, SIGTERM\)/Probe.action = "stop " + String(pidInt)/' \
-    -e 's/URLSession.shared.dataTask/Probe.session.dataTask/g' \
     -e 's/    installPasteQueueMonitor\(\)$/    \/\/ No global key monitor in tests./' \
     -e 's/func (tile|tileCurrent|tileApp|portalCurrent|applyLayout|runShell|appleScript|sendToMuse)\(/func original_\1(/' \
     Launcher.swift > "$work/Panel.swift"

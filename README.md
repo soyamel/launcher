@@ -62,7 +62,7 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | `;` / `;;` | Snippets search / new snippet. ⌘N new, ⌘E edit, ⌘⇧⌫ delete (30-day `recovery` inside `;`) |
 | ⌃Y / ⌃⇧Y | Snippet panel / capture selection as snippet |
 | `j <note>` / `todo <note>` | Quick notes, `j` + Space lists, `j clear`, `j trash` |
-| `ai <prompt>` | Single-shot AI generation (Gemini), Enter copies |
+| `ai <prompt>` | Generate with Gemini API (default), Codex CLI or Claude Code CLI. Return copies the answer |
 | `ai` + Space | AI history (last 100), right-side preview, Tab to scroll it, ⌘⇧⌫ delete one, `ai --clear` clears all |
 | ⌃⇧E | Explain selected text with AI |
 | `cfg` + Space | Press Return to open settings for AI, translation, apps, layouts, plugins, and themes. |
@@ -100,15 +100,29 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 
 Most two-letter commands also work with a slash prefix (`/c`, `/b`, …).
 
+## AI services
+
+Open `cfg` → **AI** → **AI 服务**. The default is **Gemini API**. Changes save automatically and affect only `ai`, selected-text explanations and layout generation. Choose a separate service for `tr` in **翻译**. Each tab remembers its own model IDs, CLI paths and API keys.
+
+- **Gemini API** uses the configured key and model for `ai`, selected-text explanations and layout generation. Translation uses its own service below.
+- **Codex CLI** and **Claude Code CLI** run `codex exec` or `claude -p` for all three AI features. Sign in with the approved CLI first. Leave the model blank to use its default. Spark remembers a separate model and executable path for each CLI. The path field shows the detected executable when empty. To pin a particular install, enter its absolute path without shell arguments.
+
+If the CLI asks you to sign in, press Return on the login prompt in `ai` or `tr` to open Terminal. Run `codex login` or `claude auth login` there, complete the provider's verification and retry in Spark. Spark uses the CLI's existing login. Keep passwords and verification codes out of Spark.
+
+In CLI mode, Spark sends the instructions and input to the selected program through standard input in a fresh temporary directory. Spark makes no direct HTTP request for a feature configured to use a CLI. To use only CLIs for AI and translation, select one in **both** tabs. Google translation sends text automatically even when the AI tab uses a CLI. It reports an error if the CLI fails or takes longer than two minutes. It never retries with a different service. The CLI can still use a remote model and its own credentials. Check the selected executable, account and company policy before submitting work data. Spark still saves successful `ai` prompts and answers in local history. Session plugins have separate settings.
+
 ## Translation
+
+Changing the AI service leaves translation unchanged. When upgrading from the previous shared CLI setting, Spark keeps the CLI that was actually handling translations and copies its model and path to the translation settings. Existing Gemini translations retain a separate copy of their previous key and model.
 
 Type `cfg tr` to open **翻译**, then click **保存设置** to apply your choices. **中英互译** translates text containing Chinese characters into English and other text into Simplified Chinese. Choose a fixed language to always translate into it. For another language, select **其他语言…** and enter a code supported by the service, such as `th` for Thai.
 
 - **Google 翻译** is the default. Spark sends the text after a 250 ms pause. No API key is needed.
-- **Gemini** uses the key and model from the AI tab. Press Return to send the text and Return again to copy the result.
+- **Gemini** uses the key and model in the translation tab. Press Return to send the text and Return again to copy the result.
+- **Codex CLI** and **Claude Code CLI** translate on Return through the selected command. Leave the path blank for automatic detection and the model blank for the CLI default. Both use your existing Terminal login.
 - **自定义接口** uses an OpenAI-compatible Chat Completions service. Enter its full HTTPS endpoint, model ID and separate API key. Localhost also accepts HTTP. Leave the key blank for a service without authentication. Changing the address clears the key field. Press Return to translate.
 
-Both AI options use **翻译偏好** for tone, terminology and formatting. This field only affects `tr`. Translation results stay out of AI history. API keys are saved in the local `config.json` file.
+All services except Google use **翻译偏好** for tone, terminology and formatting. This field only affects `tr`. Translation results stay out of AI history. API keys are saved in the local `config.json` file.
 
 ## Window layouts
 
@@ -116,7 +130,7 @@ Open `cfg lo` and choose a saved layout or start a new one. Type a description s
 
 **试用** moves windows immediately without saving or automatically restoring their positions. Open the apps first and allow Spark in Accessibility. Each app gets one window. Save the draft, then run `lo dev` to reuse it locally. **全部 JSON** opens the full file including the draft. Manual edits take effect only when you save them.
 
-Generation uses the model and API key in the AI tab. Gemini receives the layout instructions, an example, the display count, your description, the name field and the current draft if present. Each layout request also includes two lists of names, one for currently running desktop apps and one for the remaining apps in Spark’s index. Spark keeps paths, bundle IDs and window titles out of these lists. Generated layouts do not enter AI history. Running a saved layout with `lo` stays local.
+The service selected in the AI tab receives the layout instructions, an example, the display count, your description, the name field and the current draft if present. Each layout request also includes two lists of names, one for currently running desktop apps and one for the remaining apps in Spark’s index. Spark keeps paths, bundle IDs and window titles out of these lists. Generated layouts do not enter AI history. Running a saved layout with `lo` stays local.
 
 ## Themes
 
@@ -204,5 +218,7 @@ The shell exits when the command finishes. Spark keeps the last 96 KiB of combin
 Run `Tests/regression.sh` on an unlocked macOS desktop. The focus test briefly brings a test panel to the front. Use `Tests/regression.sh --skip-focus` while the screen is locked and run `Tests/panel-recovery.sh` separately after unlocking.
 
 `Tests/commands.sh` runs command routing, arithmetic, malformed input, simulated plugin responses and rapid switching. It uses temporary data, a private pasteboard and a local zsh smoke test. System actions, browser launches, process termination and outbound messages are intercepted or checked at the preview step. Translation and AI requests use local responses. These tests do not verify live service availability or macOS Automation permissions.
+
+`Tests/translations.sh` also runs local CLI fixtures for provider switching, prompt delivery, large responses, failures, timeout, cancellation, migration and independent combinations of AI and translation services.
 
 Run `Tests/stress.sh` separately to time 10,000 local command updates in an optimized test process. It checks dispatch latency, process CPU time, memory footprint, open descriptors and the lifetime of 625 file watchers. This measures local dispatch, excluding live services and window drawing. Use `Tests/stress.sh --leaks` for the raw macOS allocation report. The tool may also report framework allocations at process exit.

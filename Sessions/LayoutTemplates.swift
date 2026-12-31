@@ -138,18 +138,8 @@ enum LayoutAI {
         """
     }
 
-    static func result(data: Data?, status: Int) throws -> LayoutTemplate {
-        switch status {
-        case 200..<300: break
-        case 401, 403: throw LayoutError("请检查 AI 页的 API Key 和模型权限。")
-        case 429: throw LayoutError("AI 请求受限，请稍后重试或检查配额。")
-        default: throw LayoutError("生成失败（HTTP \(status)），请检查 AI 页的模型和 API Key。")
-        }
-        guard let data, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choice = (root["choices"] as? [[String: Any]])?.first,
-              let message = choice["message"] as? [String: Any],
-              var text = (message["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        else { throw LayoutError("AI 没有返回布局，请重试。") }
+    static func result(text response: String) throws -> LayoutTemplate {
+        var text = response.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```"), text.hasSuffix("```"), let first = text.firstIndex(of: "\n") {
             text = String(text[first...].dropLast(3))
         }

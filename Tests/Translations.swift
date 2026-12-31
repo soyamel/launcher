@@ -13,7 +13,7 @@ private final class MockTranslations: URLProtocol {
             let code = params.first { $0.name == "tl" }!.value!
             body = "[[[\"Google \(code)\",\"input\"],[\"!\",\"\"]]]"
         case "generativelanguage.googleapis.com":
-            precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer gemini-fake")
+            precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer translation-key")
             body = #"{"choices":[{"message":{"content":"Gemini result"}}]}"#
         case "example.invalid":
             precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer custom-fake")
@@ -41,6 +41,23 @@ enum TranslationChecks {
         let old = Data(#"{"apiKey":"gemini-fake","model":"demo","systemPrompt":"only-for-ai"}"#.utf8)
         var cfg = try JSONDecoder().decode(AppDelegate.SparkConfig.self, from: old)
         precondition(cfg.translation == TranslationSettings())
+        // Older versions silently routed all translations through the active AI CLI.
+        var legacy = cfg
+        legacy.ai.provider = .codex
+        legacy.ai.codex = CLIOptions(path: "/approved/codex", model: "old")
+        legacy.translation.connections = nil
+        var migrated = try JSONDecoder().decode(AppDelegate.SparkConfig.self, from: JSONEncoder().encode(legacy))
+        precondition(migrated.translation.provider == .codex && migrated.translation.command == legacy.ai.command)
+        migrated.ai.provider = .gemini
+        migrated.ai.codex.model = "new"
+        let restored = try JSONDecoder().decode(AppDelegate.SparkConfig.self, from: JSONEncoder().encode(migrated))
+        precondition(restored.translation.command == legacy.ai.command)
+        legacy.ai.provider = .gemini
+        legacy.translation.provider = .gemini
+        migrated = try JSONDecoder().decode(AppDelegate.SparkConfig.self, from: JSONEncoder().encode(legacy))
+        precondition(migrated.translation.connections?.geminiKey == "gemini-fake")
+        migrated.apiKey = "other"
+        precondition(migrated.translation.connections?.geminiKey == "gemini-fake")
         try host.saveConfig(cfg)
         let g = cfg.translation
         precondition(g.targetCode(for: "你好") == "en" && g.targetCode(for: "Hi") == "zh-CN")
@@ -68,7 +85,11 @@ enum TranslationChecks {
         precondition(host.items.first?.title == "Google ja!")
         cfg.translation = TranslationSettings(provider: .gemini, target: "ja",
             endpoint: "https://example.invalid/v1/chat/completions", model: "custom-model",
-            apiKey: "custom-fake", prompt: "formal")
+            apiKey: "custom-fake", prompt: "formal",
+            connections: .init(geminiKey: "translation-key", geminiModel: "translation-model"))
+        let gemini = try host.translationRequest("hello", settings: cfg.translation)
+        let encoded = String(decoding: gemini.httpBody!, as: UTF8.self)
+        precondition(encoded.contains("translation-model") && !encoded.contains("custom-model"))
         try host.saveConfig(cfg)
         host.update(query: "tr hello")
         precondition(host.items.first?.keepsPanelOpen == true && host.items.first?.subtitle.contains("回车翻译") == true)
@@ -112,5 +133,6 @@ enum TranslationChecks {
         precondition(host.loadConfig().translation == stored)
         precondition(host.loadConfig().apiKey == "gemini-fake" && host.loadAIHistory().isEmpty)
         print("PASS: settings migration, language selection, cancellation, cache, all providers, keys and errors")
+        try await AICommandChecks.run(host)
     }
 }

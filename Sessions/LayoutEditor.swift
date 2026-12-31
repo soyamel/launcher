@@ -61,7 +61,7 @@ final class LayoutEditor: NSView, NSTextFieldDelegate {
         prompt.setAccessibilityLabel("布局描述")
         add(prompt, 12, 296, 319, 26)
         button(generate, "AI 生成", #selector(generateLayout), 337, 293, 95)
-        generate.toolTip = "生成时会将布局描述、当前草稿、屏幕数量及已安装和运行中的应用名称发送给 Gemini。"
+        generate.toolTip = "生成时会将布局描述、当前草稿、屏幕数量及已安装和运行中的应用名称交给 AI 页选择的服务。"
         add(preview, 12, 99, 416, 180)
         status.font = .systemFont(ofSize: 12)
         status.maximumNumberOfLines = 2
@@ -233,15 +233,10 @@ final class LayoutEditor: NSView, NSTextFieldDelegate {
         let description = prompt.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !description.isEmpty else { message("请先描述要使用的应用和窗口位置。"); focusInput(); return }
         let cfg = host.loadConfig()
-        guard !cfg.apiKey.isEmpty, !cfg.model.isEmpty else {
-            message("请先在 AI 页填写 API Key 和模型。", error: true)
-            return
-        }
         let chosen = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let instructions = try LayoutAI.instructions(current: draft, name: chosen,
                                                          screens: NSScreen.screens.count, apps: host.layoutAppContext())
-            let req = host.aiRequest(cfg, system: instructions, prompt: description)
             request = Task { [weak self] in
                 guard let self else { return }
                 defer {
@@ -251,9 +246,9 @@ final class LayoutEditor: NSView, NSTextFieldDelegate {
                        self.host?.configTabs?.selectedTabViewItem?.view === self { focusInput() }
                 }
                 do {
-                    let (data, response) = try await URLSession.shared.data(for: req)
+                    let text = try await host.aiCompletion(cfg, system: instructions, prompt: description)
                     try Task.checkCancellation()
-                    var layout = try LayoutAI.result(data: data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
+                    var layout = try LayoutAI.result(text: text)
                     let apps = self.host?.layoutApps() ?? []
                     var seen = Set<String>()
                     for i in layout.layout.indices {

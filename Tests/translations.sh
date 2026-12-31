@@ -8,5 +8,5 @@ sed -e '/^@main/,$d' -e '/^    var dataDir: String {$/,/^    }$/c\
     var dataDir: String { CommandLine.arguments[1] }
 ' Launcher.swift > "$work/Panel.swift"
 cat Tests/Translations.swift >> "$work/Panel.swift"
-swiftc "$work/Panel.swift" Sessions/*.swift -o "$work/check"
+swiftc "$work/Panel.swift" Tests/AICommands.swift Sessions/*.swift -o "$work/check"
 "$work/check" "$work"

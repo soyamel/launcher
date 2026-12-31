@@ -5,7 +5,11 @@ import CoreGraphics
 enum LayoutTests {
     static func reject<T>(_ body: () throws -> T) {
         do { _ = try body(); fatalError("Unexpectedly accepted invalid layout") }
-        catch is LayoutError {} catch { fatalError("Unexpected error: \(error)") }
+        catch is LayoutError {} catch is AIError {} catch { fatalError("Unexpected error: \(error)") }
+    }
+
+    static func result(data: Data, status: Int) throws -> LayoutTemplate {
+        try LayoutAI.result(text: AIResponse.content(data: data, status: status))
     }
 
     static func main() throws {
@@ -17,14 +21,14 @@ enum LayoutTests {
         let data = try JSONEncoder().encode(sample)
         let json = String(decoding: data, as: UTF8.self)
         let reply = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": "```json\n\(json)\n```"]]]])
-        let parsed = try LayoutAI.result(data: reply, status: 200)
+        let parsed = try result(data: reply, status: 200)
         precondition(parsed == sample)
         // Any interruption before the last byte must leave the draft untouched.
         for cut in 0..<reply.count {
-            reject { try LayoutAI.result(data: reply.prefix(cut), status: 200) }
+            reject { try result(data: reply.prefix(cut), status: 200) }
         }
         for code in [400, 401, 429, 500, 503] {
-            reject { try LayoutAI.result(data: reply, status: code) }
+            reject { try result(data: reply, status: code) }
         }
         let valid = try JSONEncoder().encode([sample])
         for cut in 0..<valid.count {
@@ -38,8 +42,8 @@ enum LayoutTests {
         let prompt = try LayoutAI.instructions(current: sample, name: "work", screens: 2, apps: apps)
         precondition(prompt.contains("work") && prompt.contains("Visual Studio Code"))
         precondition(prompt.contains("Code-2") && prompt.contains("Local Build") && !prompt.contains("test.app"))
-        reject { try LayoutAI.result(data: reply, status: 403) }
-        reject { try LayoutAI.result(data: data, status: 200) }
+        reject { try result(data: reply, status: 403) }
+        reject { try result(data: data, status: 200) }
         let area = CGRect(x: -1000, y: 10, width: 1000, height: 600)
         precondition(sample.layout[1].frame(in: area) == CGRect(x: -400, y: 310, width: 400, height: 300))
         precondition(sample.layout[2].frame(in: area) == CGRect(x: -400, y: 10, width: 400, height: 300))

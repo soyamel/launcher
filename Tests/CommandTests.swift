@@ -13,7 +13,7 @@ private final class LocalAI: URLProtocol {
     }
     func respond(_ answer: String) {
         let data = try! JSONSerialization.data(withJSONObject: ["choices":[["message":["content":answer]]]])
-        client?.urlProtocol(self, didReceive: URLResponse(), cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -294,6 +294,7 @@ extension AppDelegate {
         precondition(cfg.apiKey.isEmpty && cfg.translation.provider == .google)
         enter("ai missing")
         activateSelected()
+        waitUntil { !self.aiLoading }
         precondition(items[0].title.contains("API key") && !aiLoading)
         cfg.apiKey = "fixture"
         try saveConfig(cfg)
@@ -474,6 +475,8 @@ extension AppDelegate {
         enter("")
         plugins = []
         print("PASS: wx, 微信, tm, filtering and logout route with local fixtures")
+        aiSession = Probe.session
+        translationSession = Probe.session
         try checkAI()
         checkLateResults()
         // Opening Layouts refreshes the app index. Use a deterministic match for bare gg.
