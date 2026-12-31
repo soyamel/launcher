@@ -70,6 +70,7 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | `lo <name>` | Window layout from `layouts.json` (fuzzy app match) |
 | `cfg lo` | Create, preview and edit window layouts in Settings → Layouts |
 | `/m h/l/k/j…` | Vim-style window tiling |
+| `chr /l` or `chr /m l` | Tile Google Chrome on the right half of the current desktop. Other app searches also accept the tiling shortcuts below. |
 | `/h` / `/l` / `/f` | Aliases for `/m h` (left half), `/m l` (right half) and `/m f` (fill available screen) |
 | `/h3` / `/c3` / `/l3` | Aliases for `/m h3` (left third), `/m c3` (middle third) and `/m l3` (right third) |
 | `po` + Space | Portal window |
@@ -92,6 +93,8 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | `/help [kw]` | List all commands |
 
 **Slash shortcuts.** Use `/` plus a letter and retain numeric suffixes such as the `3` in `/h3`. Match the entire input so longer commands like `/help` still work. Add the mapping to `commandShortcuts` in `Launcher.swift` so routing and `/help` share the same definition.
+
+**App window tiling.** Spark uses the frontmost standard window on the current desktop, skipping minimized and full-screen windows. It launches the app if needed. If there is no suitable window, Spark tries the app’s New Window menu item once. Apps without a recognized New Window action may require you to open a window manually. Allow Spark in Accessibility for window control.
 
 **Temporary window aliases.** Keep `/h`, `/l`, `/f`, `/h3`, `/c3` and `/l3` for now. If a future command needs one of these names, remind the user that the alias can be removed or reassigned before changing it. Keep the original `/m` commands available.
 

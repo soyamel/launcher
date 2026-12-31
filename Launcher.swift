@@ -2292,10 +2292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
         if q.lowercased() == "/m" || q.lowercased().hasPrefix("/m ") {
             let dir = String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces).lowercased()
-            let map: [String: (String, String)] = ["h": ("贴左", "left"), "l": ("贴右", "right"),
-                                                   "k": ("上半", "top"), "j": ("下半", "bottom"),
-                                                   "h3": ("左三分之一", "left3"), "l3": ("右三分之一", "right3"),
-                                                   "c3": ("中三分之一", "center3"), "c": ("居中一半", "center"), "f": ("全屏", "full")]
+            let map = WindowTiling.directions
             if let (name, side) = map[dir] {
                 let target = previousApp?.localizedName ?? "No active app"
                 let detail = AXIsProcessTrusted() ? "/m \(dir) · \(target)" : "Spark needs Accessibility access"
@@ -2726,18 +2723,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 self?.copyToClipboard(calc)
             })
         }
-        // "safari /m h" -> open app + tile its window. Known prefixes excluded.
-        var moveSide: String? = nil
+        // Only a separate trailing token can modify an app search.
+        var moveSide: String?
         var appQuery = q
-        let knownPrefixes = ["tr ", "yt ", "gh ", "gg ", "ggi ", "lo ", "pq", "po", "/b", "/c", "/m"]
-        if let range = q.lowercased().range(of: " /m "),
-           !knownPrefixes.contains(where: { q.lowercased().hasPrefix($0) }) {
-            let dir = String(q[range.upperBound...]).trimmingCharacters(in: .whitespaces).lowercased()
-            let sideMap = ["h": "left", "l": "right", "k": "top", "j": "bottom",
-                           "h3": "left3", "l3": "right3", "c3": "center3", "c": "center", "f": "full"]
-            if let side = sideMap[dir] {
-                moveSide = side
-                appQuery = String(q[..<range.lowerBound])
+        if let separator = q.range(of: " /", options: .backwards) {
+            let suffix = q[separator.lowerBound...].dropFirst().lowercased()
+            let command = Self.commandShortcuts.first { $0.alias == suffix }?.command ?? suffix
+            if command.hasPrefix("/m "),
+               let direction = WindowTiling.directions[command.dropFirst(3).trimmingCharacters(in: .whitespaces)] {
+                appQuery = q[..<separator.lowerBound].trimmingCharacters(in: .whitespaces)
+                moveSide = direction.1
             }
         }
         let lower = appQuery.lowercased()
@@ -2769,6 +2764,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         for app in matched {
             result.append(Item(title: app.name + (moveSide != nil ? " + 移动窗口" : ""), subtitle: app.path, opensApp: true) { [weak self] in
                 self?.recordUse(app.path, query: lower)
+                // Activating every window first can switch to another Space.
+                if let side = moveSide {
+                    self?.tileApp(path: app.path, side: side)
+                    return
+                }
                 if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.path == app.path }) {
                     running.unhide()
                     running.activate(options: [.activateAllWindows])
@@ -2783,7 +2783,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 } else {
                     NSWorkspace.shared.open(URL(fileURLWithPath: app.path))
                 }
-                if let side = moveSide { self?.tileApp(path: app.path, side: side) }
             })
         }
         if !lower.isEmpty && Self.hasCommandSpace(raw) {
@@ -2964,26 +2963,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         setWindow(w, frame: frame, screen: target)
     }
     func tileApp(path: String, side: String) {
-        // Wait for the app's window (up to ~5s), locked to this app only.
-        var attempts = 0
-        func tryTile() {
-            attempts += 1
-            if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.path == path }) {
-                let axApp = AXUIElementCreateApplication(running.processIdentifier)
-                var value: CFTypeRef?
-                if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
-                   let windows = value as? [AXUIElement], let w = windows.first,
-                   let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
-                    let frame = WindowTiling.frame(side, in: screen.visibleFrame)
-                    let top = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
-                    running.activate()
-                    _ = WindowTiling.place(w, at: WindowTiling.flip(frame, primaryTop: top), side: side)
-                    return
-                }
+        guard let primary = NSScreen.screens.first else { return }
+        let screen = panel.screen ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? primary
+        let frame = WindowTiling.flip(WindowTiling.frame(side, in: screen.visibleFrame), primaryTop: primary.frame.maxY)
+        let generation = panelGeneration
+        Task { @MainActor [weak self] in
+            guard let self, generation == panelGeneration else { return }
+            let center = NSWorkspace.shared.notificationCenter
+            var changedSpace = false
+            let observer = center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
+                                              object: nil, queue: .main) { _ in changedSpace = true }
+            defer { center.removeObserver(observer) }
+            if let message = await WindowTiling.tileApplication(path: path, side: side, frame: frame, stillCurrent: {
+                !changedSpace && generation == self.panelGeneration
+            }) {
+                showNotice(message)
             }
-            if attempts < 25 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { tryTile() } }
         }
-        tryTile()
     }
     func tileCurrent(_ side: String) {
         let target = previousApp

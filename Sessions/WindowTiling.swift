@@ -2,6 +2,11 @@ import AppKit
 import ApplicationServices
 
 enum WindowTiling {
+    static let directions = ["h": ("贴左", "left"), "l": ("贴右", "right"),
+                             "k": ("上半", "top"), "j": ("下半", "bottom"),
+                             "h3": ("左三分之一", "left3"), "l3": ("右三分之一", "right3"),
+                             "c3": ("中三分之一", "center3"), "c": ("居中一半", "center"), "f": ("全屏", "full")]
+
     // AppKit uses a bottom-left origin. AX uses the top left of display zero
     // for every display, including screens above or below the primary one.
     static func flip(_ frame: CGRect, primaryTop: CGFloat) -> CGRect {
@@ -38,7 +43,7 @@ enum WindowTiling {
         }
     }
 
-    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value

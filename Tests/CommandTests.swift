@@ -40,7 +40,10 @@ private enum Probe {
 extension AppDelegate {
     func tile(count: Int) { Probe.action = "tile\(count)" }
     func tileCurrent(_ side: String) { Probe.action = side }
-    func tileApp(path: String, side: String) { Probe.action = path + side }
+    func tileApp(path: String, side: String) {
+        precondition(Probe.action.isEmpty, "Opening the app before tiling can switch Spaces")
+        Probe.action = path + side
+    }
     func portalCurrent(targetIndex: Int? = nil) { Probe.action = "portal\(targetIndex ?? 0)" }
     @discardableResult func applyLayout(_ template: LayoutTemplate) -> [String] {
         Probe.action = template.name
@@ -75,6 +78,20 @@ extension AppDelegate {
         precondition(enter("spt").title == "Spark Test" && enter("示例").opensApp)
         run("Spark Test /m h", "/demo.appleft")
         precondition(usageCounts["/demo.app", default: 0] > 0)
+        let originalApps = apps
+        apps = [SearchApp(name: "Google Chrome", path: "/browser.app", aliases: [], bundleID: "com.google.Chrome")]
+        run("chr /l", "/browser.appright")
+        run("chr /m l", "/browser.appright")
+        run("Google Chrome /L", "/browser.appright")
+        run("chr /h", "/browser.appleft")
+        run("chr /f", "/browser.appfull")
+        run("chr /l3", "/browser.appright3")
+        run("chr /c3", "/browser.appcenter3")
+        run("chr /h3", "/browser.appleft3")
+        run("chr", "file:///browser.app")
+        precondition(enter("chr /long").title == "没找到")
+        apps = originalApps
+        print("PASS: chr /l and chr /m l tile right without activating Chrome first")
         precondition(enter("/help cfg tr").title == "cfg tr")
         enter("/help")
         precondition(items.count > 35)
