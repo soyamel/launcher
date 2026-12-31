@@ -1646,8 +1646,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
         if keepOpen { return }
-        // Judge by event, not a fixed delay: if another app activates
-        // within 2s, focus stays there; otherwise return to previous app.
+        // Only actions without an explicit app destination need the fallback.
+        // A full-screen Space transition can outlast this timer.
         let prev = previousApp
         snippetMode = false
         snippetViaSemicolon = false
@@ -2600,7 +2600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let kw = String(q.dropFirst(prefix.count + 1))
             if !kw.isEmpty {
                 guard let encoded = Self.encodedSearchTerm(kw) else { continue }
-                items = [Item(title: "\(name)：\(kw)", subtitle: "回车用默认浏览器打开") {
+                items = [Item(title: "\(name)：\(kw)", subtitle: "回车用默认浏览器打开", opensApp: true) {
                     if let url = URL(string: base + encoded) { NSWorkspace.shared.open(url) }
                 }]
                 table.reloadData()
@@ -2643,7 +2643,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 }.sorted { $0.score > $1.score }.prefix(30).map { $0.bm }
             }
             items = matched.map { bm in
-                Item(title: bm.title.isEmpty ? bm.url : bm.title, subtitle: bm.url) {
+                Item(title: bm.title.isEmpty ? bm.url : bm.title, subtitle: bm.url, opensApp: true) {
                     if let u = URL(string: bm.url) { NSWorkspace.shared.open(u) }
                 }
             }
@@ -2667,7 +2667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let q = raw.trimmingCharacters(in: .whitespaces)
         var result: [Item] = []
         if let url = detectURL(q) {
-            result.append(Item(title: "打开 \(url.absoluteString)", subtitle: "回车用默认浏览器打开") {
+            result.append(Item(title: "打开 \(url.absoluteString)", subtitle: "回车用默认浏览器打开", opensApp: true) {
                 NSWorkspace.shared.open(url)
             })
             // URL query params expanded below: edit them, then jump to the rebuilt URL.

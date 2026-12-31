@@ -100,16 +100,27 @@ extension AppDelegate {
         moveSelection(-100)
         precondition(table.selectedRow == 0)
 
+        // The URL stub never sends an activation notification, as can happen while
+        // macOS is still switching to a full-screen browser in another Space.
+        panel.alphaValue = 0
+        panel.orderFront(nil)
+        previousApp = .current
+        run("gg test", "https://www.google.com/search?q=test")
+        precondition(!panel.isVisible && previousApp == nil, "Google search scheduled a return to the previous app")
+        panel.alphaValue = 1
+        print("PASS: gg test dismisses Spark without scheduling focus restoration")
+
         for (key, base) in [("gg", "https://www.google.com/search?q="), ("gh", "https://github.com/search?q="),
                             ("yt", "https://www.youtube.com/results?search_query=")] {
             for prefix in [key, "/" + key, key.uppercased()] {
                 precondition(enter(prefix + " ").subtitle.contains("关键词"))
                 run(prefix + " C++ & #1", base + "C%2B%2B%20%26%20%231")
+                precondition(items[0].opensApp)
                 precondition(enter(key).title == "没找到")
             }
         }
         run("example.org/a?x=1&x=2#frag", "https://example.org/a?x=1&x=2#frag")
-        precondition(items.count == 4 && items[3].title == "x = 2")
+        precondition(items.count == 4 && items[0].opensApp && items[3].title == "x = 2")
         urlEditorComponents = URLComponents(string: "https://example.org/a?x=1&x=2#frag")
         urlParamFields = [("x", NSTextField(string: "a&b")), ("x", NSTextField(string: "two"))]
         precondition(rebuiltURL()?.absoluteString == "https://example.org/a?x=a%26b&x=two#frag")
@@ -125,7 +136,7 @@ extension AppDelegate {
         }
         for prefix in ["bm", "/b", "/bm"] {
             run(prefix + " hm", "https://example.org/")
-            precondition(items.count == 1)
+            precondition(items.count == 1 && items[0].opensApp)
         }
         chromeTabsApp = .current
         chromeTabsCacheAt = Date()
