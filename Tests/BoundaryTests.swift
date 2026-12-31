@@ -1,7 +1,40 @@
 import Foundation
 
 enum BoundaryTests {
+    private static func checkPanelInputSource() {
+        let pinyin = "com.sogou.inputmethod.sogou.pinyin"
+        let english = "com.apple.keylayout.Australian"
+        var input = PanelInputSource()
+        var selections = [String]()
+        func choose(_ id: String) -> Bool {
+            guard id == english || id == pinyin else { return false }
+            selections.append(id)
+            return true
+        }
+        for _ in 0..<2 {
+            input.begin(current: pinyin, choose: choose)
+            input.begin(current: english, choose: choose)
+            input.end(current: english, choose: choose)
+            input.end(current: english, choose: choose)
+        }
+        precondition(selections == [english, pinyin, english, pinyin])
+
+        selections.removeAll()
+        input.begin(current: english, choose: choose)
+        input.end(current: pinyin, choose: choose)
+        input.begin(current: pinyin, choose: { _ in false })
+        input.end(current: english, choose: choose)
+        precondition(selections.isEmpty)
+
+        input.begin(current: pinyin, choose: choose)
+        input.end(current: "another.user.choice", choose: choose)
+        input.end(current: english, choose: choose)
+        precondition(selections == [english])
+        print("PASS: input source restoration, rapid reopen, unavailable layouts and manual changes")
+    }
+
     static func run() throws {
+        checkPanelInputSource()
         for (input, expected) in ["1+2*3":"7", "(1+2)*3":"9", "1/2":"0.5", "-2 * -3":"6",
                                   "2**3":"8", "2*(3+4)/7":"2", "20%50":"10", "1.5+.25":"1.75"] {
             precondition(Calculator.evaluate(input) == expected, input)

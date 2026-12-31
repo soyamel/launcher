@@ -31,6 +31,11 @@ the sidebar in `ss` or `ss p`, double-tap to focus the existing command
 bar without changing the query. Double-tap again with the command bar
 focused to hide Spark. Other keys between taps cancel the gesture.
 
+Spark switches to an available English keyboard layout for search. When you
+close the panel, it restores the original input source if the layout Spark
+selected is still active. Both changes use macOS input source IDs directly,
+so Control-Space stays available to other apps.
+
 The pinned board, expanded reader, reply editors, project forms and terminal
 output ignore double Command. It never starts a reply or changes the layout.
 Use **⌃⌥L** to toggle the panel from any mode. In an AI answer, Tab switches
@@ -78,6 +83,8 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | `coffee [min\|off]` | Keep awake via `caffeinate`, command shown |
 | `hide [app]` | Hide an app’s windows (⌘H) and keep it running. Select the app in normal search to show it again. |
 | `quit [app]` | Quit a running app |
+| `restart [app]` | Quit and reopen a running app. Type `restart` + Space for the list, or filter by name with `restart Safari`. |
+| `reboot` + Space | Restart the Mac through Finder. This replaces the previous system-wide `restart` command. |
 | `ss [keyword]` | Open recent sessions from enabled plugins by title or project. `ss` + Space also shows Claude Code status. |
 | `sc [keyword]` | Only Codex conversations, with existing Codex shortcuts. |
 | `sa [keyword]` | Only local Claude Code sessions. Return opens the conversation in Spark. Tab replies using the same controls as Codex. |
@@ -91,6 +98,10 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | `ss pp Mycel` | Show the four latest chats in Mycel. Use a project name, unique fragment, path or saved alias. |
 | `ss p 8 2 11 5` | Replace the board with one to four conversation numbers from the list, in reading order. |
 | `/help [kw]` | List all commands |
+
+**Restarting an app.** Spark lists the previously active app first. Return asks the selected app to quit and lets it handle unsaved work. Apps that autosave may skip the prompt. Cancelling quit stops the restart. Spark waits for the original process to exit before reopening the same app bundle.
+
+With Accessibility access, Spark checks for repeated failures to respond during quit. If the app appears stuck, Spark asks before forcing it to quit and checks again before acting. Force Quit can discard unsaved changes.
 
 **Slash shortcuts.** Use `/` plus a letter and retain numeric suffixes such as the `3` in `/h3`. Match the entire input so longer commands like `/help` still work. Add the mapping to `commandShortcuts` in `Launcher.swift` so routing and `/help` share the same definition.
 

@@ -69,7 +69,7 @@ extension AppDelegate {
     }
 
     private func checkSearch() throws {
-        let commands = "ai bm bt cb cfg coffee gg ggi gh hide j lo mp muse po port pq quit rf sa sc ss tm todo tr vc wi wx yt 微信"
+        let commands = "ai bm bt cb cfg coffee gg ggi gh hide j lo mp muse po port pq quit restart rf sa sc ss tm todo tr vc wi wx yt 微信"
         for cmd in commands.split(separator: " ").map(String.init) {
             apps = [SearchApp(name: cmd, path: "/mock.app", aliases: [], bundleID: "test.app")]
             precondition(enter(cmd).opensApp && items.first?.title == cmd, cmd)
@@ -137,11 +137,25 @@ extension AppDelegate {
         }
         try write("Code/User/globalStorage/storage.json", #"{"profileAssociations":{"workspaces":{"file:///tmp/Test%20Project":{}}}}"#)
         for cmd in ["vc", "/vc"] { precondition(enter(cmd + " tpr").title == "Test Project") }
-        for cmd in ["wi", "/wi", "rf", "/rf", "hide", "quit"] {
+        for cmd in ["wi", "/wi", "rf", "/rf", "hide", "quit", "restart", "RESTART"] {
             let row = enter(cmd + " qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
             precondition(row.title.hasPrefix("没"), cmd)
         }
-        print("PASS: command boundaries, app search, help, quicklinks, URL, bm, bt, vc, wi, rf, hide, quit")
+        precondition(enter("/help restart").title == "restart [app]" && items.count == 1)
+        precondition(enter("/help reboot").title.contains("reboot"))
+        enter("restart ")
+        precondition(items.allSatisfy { $0.title.hasPrefix("Restart ") && $0.opensApp }
+                     || items.first?.title == "没有匹配的运行中 app")
+        if let app = NSWorkspace.shared.runningApplications.first(where: {
+            $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier &&
+            !$0.isTerminated && $0.bundleURL != nil && $0.processIdentifier > 0 && $0.localizedName != nil
+        }), let name = app.localizedName {
+            previousApp = app
+            precondition(enter("restart  ").title == "Restart " + name)
+            previousApp = nil
+            precondition(enter("RESTART  " + name).title == "Restart " + name)
+        }
+        print("PASS: command boundaries, app search, help, quicklinks, URL, bm, bt, vc, wi, rf, hide, quit, restart")
     }
 
     private func checkSystem() throws {
@@ -149,7 +163,7 @@ extension AppDelegate {
         let actions = [
             "tile2": "tile2", "tile3": "tile3", "tile4": "tile4", "left": "left", "right": "right",
             "max": "max", "portal": "portal0", "lock": "/usr/bin/pmset displaysleepnow",
-            "sleep": "/usr/bin/pmset sleepnow", "restart": #"tell application "Finder" to restart"#,
+            "sleep": "/usr/bin/pmset sleepnow", "reboot": #"tell application "Finder" to restart"#,
             "shutdown": #"tell application "Finder" to shut down"#, "logout": #"tell application "System Events" to log out"#,
             "empty trash": #"tell application "Finder" to empty trash"#, "screensaver": "/usr/bin/open -a ScreenSaverEngine"
         ]

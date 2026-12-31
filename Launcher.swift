@@ -191,7 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var chromeTabsError = ""
     var chromeTabsLoading = false
     var eventTap: CFMachPort?
-    var previousInputSourceID: String?
+    private var panelInputSource = PanelInputSource()
     private var panelGeneration = 0
     var previousApp: NSRunningApplication?
     var snippetHotKeyRef: EventHotKeyRef?
@@ -256,6 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        panelInputSource.end()
         for token in monitors { NSEvent.removeMonitor(token) }
         monitors.removeAll()
         updateTimer?.invalidate()
@@ -662,7 +663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             CGEvent.tapEnable(tap: tap, enable: true)
             eventTap = tap
         }
-        // Fallback hotkey: Control + Option + Space (no permission needed)
+        // Fallback hotkey: Control + Option + L (no permission needed)
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, userData -> OSStatus in
             let me = Unmanaged<AppDelegate>.fromOpaque(userData!).takeUnretainedValue()
@@ -1461,6 +1462,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
     }
 
+    private func dismissSearchPanel() {
+        panel.orderOut(nil)
+        panelInputSource.end()
+    }
+
     func hidePanel(restoreFocus: Bool = true, keepPreviousApp: Bool = false) {
         queryGeneration &+= 1
         endSessionQuery()
@@ -1473,7 +1479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         snippetMode = false
         snippetViaSemicolon = false
         field.placeholderString = "Search"
-        panel.orderOut(nil)
+        dismissSearchPanel()
         // Return focus to the app that was frontmost before Spark opened,
         // unless the action itself opened another app (then that app is
         // already frontmost and this is a no-op in practice).
@@ -1481,32 +1487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             prev.activate(options: [])
         }
         if !keepPreviousApp { previousApp = nil }
-        if let prevID = previousInputSourceID {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.restoreInputSource(prevID)
-            }
-            previousInputSourceID = nil
-        }
     }
-
-    func restoreInputSource(_ prevID: String) {
-        guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-              let idPtr = TISGetInputSourceProperty(current, kTISPropertyInputSourceID) else { return }
-        let currentID = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
-        guard currentID != prevID else { return }
-        let src = CGEventSource(stateID: .combinedSessionState)
-        for down in [true, false] {
-            if let e = CGEvent(keyboardEventSource: src, virtualKey: 49, keyDown: down) {
-                e.flags = .maskControl
-                e.post(tap: .cgSessionEventTap)
-            }
-        }
-    }
-
-
-
-
-
 
     private func centerSearchPanel() {
         let mouse = NSEvent.mouseLocation
@@ -1532,19 +1513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         updateRunningApps()
         refreshApps()
         centerSearchPanel()
-        if previousInputSourceID == nil,
-           let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-           let idPtr = TISGetInputSourceProperty(current, kTISPropertyInputSourceID) {
-            previousInputSourceID = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
-        }
-        for layoutID in ["com.apple.keylayout.ABC", "com.apple.keylayout.US", "com.apple.keylayout.Australian"] {
-            let filter = [kTISPropertyInputSourceID: layoutID] as CFDictionary
-            if let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
-               let layout = list.first {
-                TISSelectInputSource(layout)
-                break
-            }
-        }
+        panelInputSource.begin()
         // Hiding Spark does not discard an active command or its result.
         terminal?.isHidden = snippetMode
         if let terminal, !snippetMode {
@@ -1672,7 +1641,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             snippetMode = false
             snippetViaSemicolon = false
             field.placeholderString = "Search"
-            panel.orderOut(nil)
+            dismissSearchPanel()
             previousApp = nil
             return
         }
@@ -1683,7 +1652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         snippetMode = false
         snippetViaSemicolon = false
         field.placeholderString = "Search"
-        panel.orderOut(nil)
+        dismissSearchPanel()
         var settled = false
         var observer: NSObjectProtocol?
         let settle: (Bool) -> Void = { [weak self] openedOther in
@@ -1985,6 +1954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 ("pq [n]", "Paste queue: paste last n items in order", "pq "),
                 ("hide [app]", "Hide a running app (⌘H)", "hide "),
                 ("quit [app]", "Quit a running app", "quit "),
+                ("restart [app]", "Quit and reopen a running app · 重启应用", "restart "),
                 ("; <title>", "Snippets: search by title", ";"),
                 (";;", "Snippets: create new", ";;"),
                 ("j <note>", "Quick note with timestamp", "j "),
@@ -2011,7 +1981,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 ("cfg", "Settings: theme, AI, apps, layouts and plugins", "cfg "),
                 ("cfg theme", "Preview and switch color themes", "cfg theme"),
                 ("<url>?a=1&b=2", "Open URL, edit query params below", ""),
-                ("lock / sleep / restart", "System commands · press Space after the name", ""),
+                ("lock / sleep / reboot", "Mac system commands · press Space after the name", ""),
             ]
             let shown = kw.isEmpty ? commands : commands.filter {
                 $0.0.lowercased().contains(kw) || $0.1.lowercased().contains(kw)
@@ -2233,16 +2203,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             return
         }
         let appCommand = lowerQ.prefix { $0 != " " }
-        if appCommand == "hide" || appCommand == "quit" {
+        if appCommand == "hide" || appCommand == "quit" || appCommand == "restart" {
             let hiding = appCommand == "hide"
+            let restarting = appCommand == "restart"
             let kw = lowerQ.dropFirst(appCommand.count).trimmingCharacters(in: .whitespaces)
-            let running = NSWorkspace.shared.runningApplications.filter {
+            var running = NSWorkspace.shared.runningApplications.filter {
                 $0.activationPolicy == .regular &&
                 $0.bundleIdentifier != Bundle.main.bundleIdentifier &&
+                (!restarting || (!$0.isTerminated && $0.bundleURL != nil && $0.processIdentifier > 0)) &&
                 (!hiding || !$0.isHidden) &&
                 (kw.isEmpty || ($0.localizedName ?? "").lowercased().contains(kw))
             }
+            if restarting, let index = running.firstIndex(where: {
+                kw.isEmpty ? $0 == previousApp : $0.localizedName?.lowercased() == kw
+            }) {
+                running.insert(running.remove(at: index), at: 0)
+            }
             items = running.map { app in
+                if restarting {
+                    return Item(title: "Restart \(app.localizedName ?? "?")",
+                                subtitle: "退出后重新打开 · 请在应用中处理保存提示 · 强制退出前会确认",
+                                opensApp: true) {
+                        Task { await AppRestart.start(app) }
+                    }
+                }
                 if hiding {
                     return Item(title: "Hide \(app.localizedName ?? "?")", subtitle: "回车隐藏这个 app（⌘H），保持运行") { [weak self] in
                         // Restoring focus to the app we just hid would reveal it again.
@@ -3120,7 +3104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         return skipped
     }
 
-    // System commands: lock / sleep / restart / shutdown / logout / empty trash.
+    // System commands: lock / sleep / reboot / shutdown / logout / empty trash.
     // Restart, shutdown and logout go through Finder, which prompts to save
     // open documents first, so a stray Enter cannot lose work silently.
     private static func portListeners(_ port: Int) throws -> [(name: String, pid: Int32)] {
@@ -3162,7 +3146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             ("睡眠 Sleep", "让 Mac 睡眠", "sleep shuimian 睡眠 休眠", { [weak self] in
                 self?.runShell("/usr/bin/pmset", ["sleepnow"])
             }),
-            ("重启 Restart", "通过 Finder 重启，会提示保存", "restart reboot chongqi 重启", { [weak self] in
+            ("重启 Mac · Reboot", "通过 Finder 重启整台 Mac，会提示保存", "reboot chongqi 重启", { [weak self] in
                 self?.appleScript("tell application \"Finder\" to restart")
             }),
             ("关机 Shut Down", "通过 Finder 关机，会提示保存", "shutdown poweroff guanji 关机", { [weak self] in
