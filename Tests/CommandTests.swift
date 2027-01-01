@@ -80,6 +80,25 @@ extension AppDelegate {
         print("PASS: \(text)")
     }
 
+    private func checkAppHistory() {
+        let short = SearchApp(name: "Code", path: "/Code.app", aliases: [], bundleID: "")
+        let long = SearchApp(name: "Code Editor", path: "/Editor.app", aliases: [], bundleID: "")
+        let candidates = [short, long]
+        func first(_ history: AppHistory, _ query: String = "") -> SearchApp? {
+            history.ranked(candidates, query: query) { $0 }.first
+        }
+        let history = AppHistory(defaults: appDefaults, command: "fixture")
+        for _ in 0..<10 { history.record(long.path, query: "") }
+        precondition(first(history) == long && first(history, "co") == long)
+        precondition(first(history, "code") == short && first(history, "ce") == long)
+        history.record(short.path, query: "co")
+        let restored = AppHistory(defaults: appDefaults, command: "fixture")
+        precondition(first(restored) == long && first(restored, "co") == short)
+        precondition(first(restored, "missing") == nil)
+        precondition(first(appHistory) == short && appHistory.counts.isEmpty)
+        print("PASS: persisted app frequency, fuzzy matches, exact names and remembered choices")
+    }
+
     private func checkSearch() throws {
         let commands = "ai bm bt cb cfg coffee gg ggi gh hide j lo mp muse po port pq quit restart rf sa sc ss tm todo tr vc wi wx yt 微信"
         for cmd in commands.split(separator: " ").map(String.init) {
@@ -89,7 +108,7 @@ extension AppDelegate {
         apps = [SearchApp(name: "Spark Test", path: "/demo.app", aliases: ["示例"], bundleID: "demo.app")]
         precondition(enter("spt").title == "Spark Test" && enter("示例").opensApp)
         run("Spark Test /m h", "/demo.appleft")
-        precondition(usageCounts["/demo.app", default: 0] > 0)
+        precondition(appHistory.counts["/demo.app"] == 1)
         let originalApps = apps
         apps = [SearchApp(name: "Google Chrome", path: "/browser.app", aliases: [], bundleID: "com.google.Chrome")]
         run("chr /l", "/browser.appright")
@@ -179,6 +198,7 @@ extension AppDelegate {
         precondition(enter("/help restart").title == "restart [app]" && items.count == 1)
         precondition(enter("/help reboot").title.contains("reboot"))
         enter("restart ")
+        precondition(commandHistories.values.allSatisfy { $0.counts.isEmpty })
         precondition(items.allSatisfy { $0.title.hasPrefix("Restart ") && $0.opensApp }
                      || items.first?.title == "没有匹配的运行中 app")
         if let app = NSWorkspace.shared.runningApplications.first(where: {
@@ -189,14 +209,25 @@ extension AppDelegate {
             precondition(enter("restart  ").title == "Restart " + name)
             activateSelected()
             precondition(Probe.action == "restart " + String(app.processIdentifier))
+            let path = app.bundleURL!.path
+            precondition(commandHistories["restart"]?.counts[path] == 1)
+            previousApp = NSWorkspace.shared.runningApplications.first {
+                $0.activationPolicy == .regular && $0.bundleURL != nil && $0.bundleURL != app.bundleURL &&
+                $0.bundleIdentifier != Bundle.main.bundleIdentifier
+            }
+            precondition(enter("restart ").title == "Restart " + name)
             previousApp = nil
             precondition(enter("RESTART  " + name).title == "Restart " + name)
+            activateSelected()
+            let restored = AppHistory(defaults: appDefaults, command: "restart")
+            precondition(restored.counts[path] == 2 && appHistory.counts[path] == nil)
         }
         for verb in ["hide", "quit"] {
             let row = enter(verb + " ")
             if row.title.hasPrefix("没有匹配") { continue }
             activateSelected()
             precondition(Probe.action.hasPrefix(verb + " "))
+            precondition(commandHistories[verb]?.counts.values.reduce(0, +) == 1)
         }
         print("PASS: command boundaries, app search, help, quicklinks, URL, bm, bt, vc, wi, rf, hide, quit, restart")
     }
@@ -533,7 +564,9 @@ extension AppDelegate {
         print("PASS: t: single-line guard, real zsh output")
     }
 
-    func checkCommands() throws {
+    func checkCommands(defaults: UserDefaults) throws {
+        appDefaults = defaults
+        board = SessionBoard(defaults: defaults)
         plugins = []
         buildPanel()
         checkTerminal()
@@ -541,6 +574,7 @@ extension AppDelegate {
         activateSelected()
         precondition(Probe.copied == "56088")
         for query in ["12+", "12+(", "12+(3*", "12+(3*2)", "12+", "12", "1", ""] { enter(query) }
+        checkAppHistory()
         try checkSearch()
         try checkSystem()
         try checkData()
@@ -593,7 +627,6 @@ enum CommandTests {
             UserDefaults.standard.removePersistentDomain(forName: suite)
             Probe.clipboard.releaseGlobally()
         }
-        app.board = SessionBoard(defaults: UserDefaults(suiteName: suite)!)
-        try app.checkCommands()
+        try app.checkCommands(defaults: UserDefaults(suiteName: suite)!)
     }
 }

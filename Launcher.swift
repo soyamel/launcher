@@ -56,6 +56,55 @@ struct SearchApp: Equatable {
     }
 }
 
+// Keep launch history under its original keys. Each action learns its own targets.
+private final class AppHistory {
+    private let defaults: UserDefaults
+    private let countsKey: String
+    private let choicesKey: String
+    private(set) var counts: [String: Int]
+    private var choices: [String: String]
+
+    init(defaults: UserDefaults, command: String = "") {
+        let prefix = command.isEmpty ? "" : command + "."
+        self.defaults = defaults
+        countsKey = prefix + "usageCounts"
+        choicesKey = prefix + "appChoices"
+        counts = defaults.dictionary(forKey: countsKey) as? [String: Int] ?? [:]
+        choices = defaults.dictionary(forKey: choicesKey) as? [String: String] ?? [:]
+    }
+
+    func record(_ path: String, query: String) {
+        guard !path.isEmpty else { return }
+        counts[path, default: 0] += 1
+        defaults.set(counts, forKey: countsKey)
+        if !query.isEmpty, choices[query] != path {
+            choices[query] = path
+            defaults.set(choices, forKey: choicesKey)
+        }
+    }
+
+    func ranked<T>(_ candidates: [T], query: String, runningPaths: Set<String> = [],
+                   app: (T) -> SearchApp) -> [T] {
+        if query.isEmpty {
+            return candidates.map { candidate in
+                let path = app(candidate).path
+                return (candidate, (counts[path] ?? 0) + (runningPaths.contains(path) ? 1000 : 0))
+            }.sorted { $0.1 > $1.1 }.map { $0.0 }
+        }
+        let letters = Array(query)
+        let preferred = choices[query]
+        return candidates.compactMap { candidate -> (candidate: T, score: SearchApp.Score)? in
+            let target = app(candidate)
+            guard var score = target.score(query, letters: letters) else { return nil }
+            if target.path == preferred { score.tier = .remembered }
+            // Prefer the running copy on exact ties, above the capped usage bonus.
+            if score.tier == .exact && runningPaths.contains(target.path) { score.quality += 21 }
+            score.quality += min(counts[target.path] ?? 0, 20)
+            return (candidate, score)
+        }.sorted { $0.score > $1.score }.map { $0.candidate }
+    }
+}
+
 struct SearchName: Equatable {
     let letters: [Character]
     let wordStarts: [Int]
@@ -176,7 +225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     private var indexedApps: [SearchApp] = []
     private var apps: [SearchApp] = []
     private var runningPaths = Set<String>()
-    private lazy var appChoices = UserDefaults.standard.dictionary(forKey: "appChoices") as? [String: String] ?? [:]
+    private var appDefaults = UserDefaults.standard
+    private lazy var appHistory = AppHistory(defaults: appDefaults)
+    private lazy var commandHistories = ["hide", "quit", "restart"].reduce(into: [String: AppHistory]()) {
+        $0[$1] = AppHistory(defaults: appDefaults, command: $1)
+    }
     var hotKeyRef: EventHotKeyRef?
     var translationSession: URLSession = .shared
     var translateTask: Task<Void, Never>?
@@ -205,10 +258,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var urlParamFields: [(key: String, field: NSTextField)] = []
     var urlEditorComponents: URLComponents?
     var pasteQueue: [String] = []
-    var usageCounts: [String: Int] {
-        get { UserDefaults.standard.dictionary(forKey: "usageCounts") as? [String: Int] ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: "usageCounts") }
-    }
     // Data lives in Application Support; migrates (copy, never move)
     // from the old repo folder on first run, falls back if copy fails.
     var dataDir: String {
@@ -229,15 +278,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
     func dataPath(_ name: String) -> String { dataDir + "/" + name }
 
-    func recordUse(_ path: String, query: String) {
-        var counts = usageCounts
-        counts[path, default: 0] += 1
-        usageCounts = counts
-        if !query.isEmpty, appChoices[query] != path {
-            appChoices[query] = path
-            UserDefaults.standard.set(appChoices, forKey: "appChoices")
-        }
-    }
     var pasteQueueIndex = 0
     var lastChangeCount = NSPasteboard.general.changeCount
     var bookmarks: [(title: String, url: String)] = []
@@ -304,7 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         let config = loadConfig()
         config.theme.activate()
-        indexedApps = Self.scanApps(folders: config.appFolders, usedPaths: Array(usageCounts.keys))
+        indexedApps = Self.scanApps(folders: config.appFolders, usedPaths: Array(appHistory.counts.keys))
         updateRunningApps()
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(runningAppsChanged(_:)),
@@ -439,7 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         scanningApps = true
         let folders = loadConfig().appFolders
-        let usedPaths = Array(usageCounts.keys)
+        let usedPaths = Array(appHistory.counts.keys)
         DispatchQueue.global(qos: .userInitiated).async {
             let updated = AppDelegate.scanApps(folders: folders, usedPaths: usedPaths)
             DispatchQueue.main.async { [weak self] in
@@ -2204,8 +2244,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             showSessions(String(q.dropFirst(2)).trimmingCharacters(in: .whitespaces))
             return
         }
-        let appCommand = lowerQ.prefix { $0 != " " }
-        if appCommand == "hide" || appCommand == "quit" || appCommand == "restart" {
+        let appCommand = String(lowerQ.prefix { $0 != " " })
+        if let history = commandHistories[appCommand] {
             let hiding = appCommand == "hide"
             let restarting = appCommand == "restart"
             let kw = lowerQ.dropFirst(appCommand.count).trimmingCharacters(in: .whitespaces)
@@ -2213,30 +2253,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 $0.activationPolicy == .regular &&
                 $0.bundleIdentifier != Bundle.main.bundleIdentifier &&
                 (!restarting || (!$0.isTerminated && $0.bundleURL != nil && $0.processIdentifier > 0)) &&
-                (!hiding || !$0.isHidden) &&
-                (kw.isEmpty || ($0.localizedName ?? "").lowercased().contains(kw))
+                (!hiding || !$0.isHidden)
             }
-            if restarting, let index = running.firstIndex(where: {
-                kw.isEmpty ? $0 == previousApp : $0.localizedName?.lowercased() == kw
-            }) {
+            // Stable sorting keeps the previous app first among equally frequent restarts.
+            if restarting, kw.isEmpty, let previousApp, let index = running.firstIndex(of: previousApp) {
                 running.insert(running.remove(at: index), at: 0)
             }
-            items = running.map { app in
+            let targets = running.map { app in
+                (app: app, target: SearchApp(name: app.localizedName ?? "?",
+                    path: app.bundleURL?.path ?? app.bundleIdentifier ?? "", aliases: [], bundleID: ""))
+            }
+            items = history.ranked(targets, query: kw, app: { $0.target }).map { app, target in
+                let record = { history.record(target.path, query: kw) }
                 if restarting {
                     return Item(title: "Restart \(app.localizedName ?? "?")",
                                 subtitle: "退出后重新打开 · 请在应用中处理保存提示 · 强制退出前会确认",
                                 opensApp: true) {
+                        record()
                         Task { await AppRestart.start(app) }
                     }
                 }
                 if hiding {
                     return Item(title: "Hide \(app.localizedName ?? "?")", subtitle: "回车隐藏这个 app（⌘H），保持运行") { [weak self] in
+                        record()
                         // Restoring focus to the app we just hid would reveal it again.
                         if self?.previousApp == app { self?.previousApp = nil }
                         app.hide()
                     }
                 }
                 return Item(title: "Quit \(app.localizedName ?? "?")", subtitle: "回车关闭这个 app") {
+                    record()
                     app.terminate()
                 }
             }
@@ -2707,24 +2753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             }
         }
         let lower = appQuery.lowercased()
-        let counts = usageCounts
-        let ranked: [SearchApp]
-        if lower.isEmpty {
-            ranked = apps.map { app in
-                (app, (counts[app.path] ?? 0) + (runningPaths.contains(app.path) ? 1000 : 0))
-            }.sorted { $0.1 > $1.1 }.map { $0.0 }
-        } else {
-            let letters = Array(lower)
-            let preferred = appChoices[lower]
-            ranked = apps.compactMap { app -> (app: SearchApp, score: SearchApp.Score)? in
-                guard var score = app.score(lower, letters: letters) else { return nil }
-                if app.path == preferred { score.tier = .remembered }
-                // Prefer the running copy on exact ties, above the capped usage bonus.
-                if score.tier == .exact && runningPaths.contains(app.path) { score.quality += 21 }
-                score.quality += min(counts[app.path] ?? 0, 20)
-                return (app, score)
-            }.sorted { $0.score > $1.score }.map { $0.app }
-        }
+        let ranked = appHistory.ranked(apps, query: lower, runningPaths: runningPaths) { $0 }
         let limit = 30
         var matched = Array(ranked.prefix(limit))
         // A new match can push the selected app just below the display limit.
@@ -2734,7 +2763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         for app in matched {
             result.append(Item(title: app.name + (moveSide != nil ? " + 移动窗口" : ""), subtitle: app.path, opensApp: true) { [weak self] in
-                self?.recordUse(app.path, query: lower)
+                self?.appHistory.record(app.path, query: lower)
                 // Activating every window first can switch to another Space.
                 if let side = moveSide {
                     self?.tileApp(path: app.path, side: side)

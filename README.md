@@ -99,7 +99,9 @@ to system commands and chat plugin aliases. Explicit prefixes such as
 | `ss p 8 2 11 5` | Replace the board with one to four conversation numbers from the list, in reading order. |
 | `/help [kw]` | List all commands |
 
-**Restarting an app.** Spark lists the previously active app first. Return asks the selected app to quit and lets it handle unsaved work. Apps that autosave may skip the prompt. Cancelling quit stops the restart. Spark waits for the original process to exit before reopening the same app bundle.
+**Choosing a running app.** `restart`, `quit` and `hide` each remember your selections locally, separately from app launches. Press Space after the command to see your most frequent choices first. For `restart`, the previously active app wins ties. Type part of a name or initials to use the same fuzzy ranking as app search. Spark remembers which app you picked for that query.
+
+**Restarting an app.** Return asks the selected app to quit and lets it handle unsaved work. Apps that autosave may skip the prompt. Cancelling quit stops the restart. Spark waits for the original process to exit before reopening the same app bundle.
 
 With Accessibility access, Spark checks for repeated failures to respond during quit. If the app appears stuck, Spark asks before forcing it to quit and checks again before acting. Force Quit can discard unsaved changes.
 
