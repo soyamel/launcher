@@ -223,8 +223,9 @@ final class LayoutEditor: NSView, NSTextFieldDelegate {
             message("请先在系统设置的「隐私与安全性 → 辅助功能」中允许 Spark 控制窗口。", error: true)
             return
         }
-        let skipped = host.applyLayout(draft)
-        message(skipped.isEmpty ? "已试用，未写入文件。" : "未能调整 \(skipped.joined(separator: "、"))。请确认窗口已打开且未全屏。")
+        host.applyLayout(draft) { [weak self] skipped in
+            self?.message(skipped.isEmpty ? "已试用，未写入文件。" : "未能调整 \(skipped.joined(separator: "、"))。请确认窗口已打开且未全屏。")
+        }
     }
 
     @objc private func generateLayout() {

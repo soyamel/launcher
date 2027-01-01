@@ -193,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     var eventTap: CFMachPort?
     private var panelInputSource = PanelInputSource()
     private var panelGeneration = 0
+    private var windowCommand: Task<Void, Never>?
     var previousApp: NSRunningApplication?
     var snippetHotKeyRef: EventHotKeyRef?
     var captureHotKeyRef: EventHotKeyRef?
@@ -1500,6 +1501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func showPanel() {
+        windowCommand?.cancel()
         panelGeneration += 1
         endSessionQuery()
         if let front = NSWorkspace.shared.frontmostApplication,
@@ -2850,134 +2852,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
     }
 
-    func visibleWindows() -> [AXUIElement] {
-        var result: [AXUIElement] = []
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-            if app.bundleIdentifier == Bundle.main.bundleIdentifier { continue }
-            let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            var value: CFTypeRef?
-            if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
-               let windows = value as? [AXUIElement] {
-                for w in windows {
-                    var minVal: CFTypeRef?
-                    AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &minVal)
-                    if (minVal as? Bool) != true { result.append(w) }
-                }
-            }
+    // Cancel pending geometry changes before a new command or Space can
+    // inherit them. All waits yield the main actor so Spark stays responsive.
+    private func runWindowCommand(_ action: @escaping @MainActor () async -> Void) {
+        windowCommand?.cancel()
+        guard AXIsProcessTrusted() else {
+            showNotice("请在系统设置 → 隐私与安全性 → 辅助功能中允许 Spark。")
+            return
         }
-        return result
-    }
-    func setWindow(_ w: AXUIElement, frame: NSRect, screen: NSScreen) {
-        // AX coords top-left origin
-        var pos = WindowTiling.flip(frame, primaryTop: NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY).origin
-        var size = CGSize(width: frame.width, height: frame.height)
-        if let pv = AXValueCreate(.cgPoint, &pos) {
-            AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+        let task = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            await action()
         }
-        if let sv = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+        windowCommand = task
+        let center = NSWorkspace.shared.notificationCenter
+        let observer = center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
+                                          object: nil, queue: .main) { _ in task.cancel() }
+        Task {
+            await task.value
+            center.removeObserver(observer)
         }
     }
+
     func tile(count: Int) {
-        guard let screen = NSScreen.main else { return }
-        let area = screen.visibleFrame
-        let windows = Array(visibleWindows().prefix(count))
-        guard !windows.isEmpty else { return }
-        let frames: [NSRect]
-        switch count {
-        case 2:
-            frames = [NSRect(x: area.minX, y: area.minY, width: area.width/2, height: area.height),
-                      NSRect(x: area.midX, y: area.minY, width: area.width/2, height: area.height)]
-        case 3: // 1 left + 2 right stacked
-            frames = [NSRect(x: area.minX, y: area.minY, width: area.width/2, height: area.height),
-                      NSRect(x: area.midX, y: area.midY, width: area.width/2, height: area.height/2),
-                      NSRect(x: area.midX, y: area.minY, width: area.width/2, height: area.height/2)]
-        default: // 4 grid
-            frames = [NSRect(x: area.minX, y: area.midY, width: area.width/2, height: area.height/2),
-                      NSRect(x: area.midX, y: area.midY, width: area.width/2, height: area.height/2),
-                      NSRect(x: area.minX, y: area.minY, width: area.width/2, height: area.height/2),
-                      NSRect(x: area.midX, y: area.minY, width: area.width/2, height: area.height/2)]
+        guard let screen = panel.screen ?? NSScreen.main, let primary = NSScreen.screens.first else { return }
+        let frames = WindowTiling.grid(count, in: screen.visibleFrame).map {
+            WindowTiling.flip($0, primaryTop: primary.frame.maxY)
         }
-        for (w, f) in zip(windows, frames) { setWindow(w, frame: f, screen: screen) }
+        runWindowCommand { [self] in
+            guard let windows = WindowTiling.visibleWindows(limit: count), !windows.isEmpty else {
+                showNotice("当前桌面没有可调整的窗口。")
+                return
+            }
+            var failed = 0
+            for (window, frame) in zip(windows, frames) {
+                guard !Task.isCancelled else { return }
+                if !(await WindowTiling.place(window, at: frame)) { failed += 1 }
+            }
+            if failed > 0 && !Task.isCancelled { showNotice("有 \(failed) 个窗口无法调整到指定位置和大小。") }
+        }
     }
+
     func portalCurrent(targetIndex: Int? = nil) {
-        guard NSScreen.screens.count > 1, let prev = previousApp else { return }
-        let axApp = AXUIElementCreateApplication(prev.processIdentifier)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &value) == .success,
-              let w = value as! AXUIElement? else { return }
-        var posVal: CFTypeRef?; var sizeVal: CFTypeRef?
-        AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &posVal)
-        AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sizeVal)
-        var pos = CGPoint.zero; var size = CGSize.zero
-        if let pv = posVal { AXValueGetValue(pv as! AXValue, .cgPoint, &pos) }
-        if let sv = sizeVal { AXValueGetValue(sv as! AXValue, .cgSize, &size) }
-        // AX top-left -> Cocoa bottom-left (primary screen height)
-        let primaryH = NSScreen.screens[0].frame.height
-        let cocoaRect = NSRect(x: pos.x, y: primaryH - pos.y - size.height, width: size.width, height: size.height)
-        guard let current = NSScreen.screens.first(where: { $0.frame.intersects(cocoaRect) }) else { return }
-        let target: NSScreen
-        if let idx = targetIndex, idx >= 1, idx <= NSScreen.screens.count {
-            target = NSScreen.screens[idx - 1]
-        } else if let curIdx = NSScreen.screens.firstIndex(of: current) {
-            target = NSScreen.screens[(curIdx + 1) % NSScreen.screens.count]
-        } else { return }
-        let ca = current.visibleFrame, ta = target.visibleFrame
-        let relX = (cocoaRect.minX - ca.minX) / ca.width
-        let relY = (cocoaRect.minY - ca.minY) / ca.height
-        let relW = cocoaRect.width / ca.width
-        let relH = cocoaRect.height / ca.height
-        let frame = NSRect(x: ta.minX + relX * ta.width, y: ta.minY + relY * ta.height,
-                           width: relW * ta.width, height: relH * ta.height)
-        setWindow(w, frame: frame, screen: target)
+        moveCurrent(side: "portal", targetIndex: targetIndex)
     }
+
     func tileApp(path: String, side: String) {
         guard let primary = NSScreen.screens.first else { return }
         let screen = panel.screen ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? primary
         let frame = WindowTiling.flip(WindowTiling.frame(side, in: screen.visibleFrame), primaryTop: primary.frame.maxY)
-        let generation = panelGeneration
-        Task { @MainActor [weak self] in
-            guard let self, generation == panelGeneration else { return }
-            let center = NSWorkspace.shared.notificationCenter
-            var changedSpace = false
-            let observer = center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
-                                              object: nil, queue: .main) { _ in changedSpace = true }
-            defer { center.removeObserver(observer) }
-            if let message = await WindowTiling.tileApplication(path: path, side: side, frame: frame, stillCurrent: {
-                !changedSpace && generation == self.panelGeneration
-            }) {
-                showNotice(message)
-            }
+        runWindowCommand { [self] in
+            if let message = await WindowTiling.tileApplication(path: path, side: side, frame: frame),
+               !Task.isCancelled { showNotice(message) }
         }
     }
+
     func tileCurrent(_ side: String) {
+        moveCurrent(side: side, targetIndex: nil)
+    }
+
+    private func moveCurrent(side: String, targetIndex: Int?) {
         let target = previousApp
-        let current = panelGeneration
         let fallbackScreen = panel.screen ?? NSScreen.main
         hidePanel()
-        guard AXIsProcessTrusted() else {
-            showNotice("Allow Spark in Privacy & Security → Accessibility.")
-            return
-        }
         guard let target, !target.isTerminated, target.processIdentifier != getpid() else {
             showNotice("Select a window before opening Spark.")
             return
         }
-        let app = AXUIElementCreateApplication(target.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.3)
-
-        // Some apps publish AXFocusedWindow only after they regain focus.
-        // Retry against this PID only, never the next app the user clicks.
-        func apply(_ attempts: Int) {
-            guard current == panelGeneration, !panel.isVisible, !target.isTerminated else { return }
-            // Activation can be declined. On the final attempt still check the
-            // original application's own windows, never the new frontmost app.
-            guard target.isActive || attempts == 0, let window = WindowTiling.target(app) else {
-                if attempts > 0 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { apply(attempts - 1) }
-                } else {
-                    showNotice("No active window found for \(target.localizedName ?? "this app").")
+        runWindowCommand { [self] in
+            let app = AXUIElementCreateApplication(target.processIdentifier)
+            AXUIElementSetMessagingTimeout(app, 0.3)
+            // Retry only against the original PID while focus is returning.
+            var selected: AXUIElement?
+            for attempt in 0...4 {
+                guard !Task.isCancelled, !target.isTerminated else { return }
+                if target.isActive || attempt == 4 {
+                    selected = WindowTiling.target(app)
+                    if selected != nil || attempt == 4 { break }
                 }
+                do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+            }
+            guard let window = selected, let bounds = WindowTiling.bounds(window) else {
+                showNotice("No active window found for \(target.localizedName ?? "this app").")
                 return
             }
             guard !WindowTiling.isFullScreen(window) else {
@@ -2987,16 +2943,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let screens = NSScreen.screens
             guard let primary = screens.first else { return }
             let top = primary.frame.maxY
-            let index = WindowTiling.bounds(window).flatMap {
-                WindowTiling.screenIndex(for: WindowTiling.flip($0, primaryTop: top), screens: screens.map(\.frame))
+            let rect = WindowTiling.flip(bounds, primaryTop: top)
+            let index = WindowTiling.screenIndex(for: rect, screens: screens.map(\.frame))
+            let frame: CGRect
+            if side == "portal" {
+                guard let index, screens.count > 1,
+                      let projected = WindowTiling.portal(rect, from: index, to: targetIndex,
+                                                         areas: screens.map(\.visibleFrame)) else {
+                    showNotice("未找到可用的目标屏幕。")
+                    return
+                }
+                frame = projected
+            } else {
+                let screen = index.map { screens[$0] } ?? fallbackScreen ?? primary
+                frame = WindowTiling.frame(side, in: screen.visibleFrame)
             }
-            let screen = index.map { screens[$0] } ?? fallbackScreen ?? primary
-            let frame = WindowTiling.frame(side, in: screen.visibleFrame)
-            if !WindowTiling.place(window, at: WindowTiling.flip(frame, primaryTop: top), side: side) {
-                showNotice("This window could not be moved or resized.")
-            }
+            if !(await WindowTiling.place(window, at: WindowTiling.flip(frame, primaryTop: top), side: side)),
+               !Task.isCancelled { showNotice("无法将窗口调整到指定位置和大小。") }
         }
-        DispatchQueue.main.async { apply(4) }
     }
 
     private static func encodedSearchTerm(_ keywords: String) -> String? {
@@ -3072,8 +3036,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
               let templates = try? JSONDecoder().decode([LayoutTemplate].self, from: data) else { return [] }
         return templates
     }
-    @discardableResult
-    func applyLayout(_ template: LayoutTemplate) -> [String] {
+    func applyLayout(_ template: LayoutTemplate, completion: (([String]) -> Void)? = nil) {
+        runWindowCommand { [self] in
+            let skipped = await placeLayout(template)
+            guard !Task.isCancelled else { return }
+            if let completion { completion(skipped) }
+            else if !skipped.isEmpty { showNotice("未能调整 " + skipped.joined(separator: "、")) }
+        }
+    }
+
+    private func placeLayout(_ template: LayoutTemplate) async -> [String] {
         let mouse = NSEvent.mouseLocation
         let screens = NSScreen.screens
         let mouseScreen = screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
@@ -3081,6 +3053,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         var skipped = [String]()
         for slot in template.layout {
+            guard !Task.isCancelled else { break }
             let screen = slot.screen.flatMap { screens.indices.contains($0) ? screens[$0] : nil } ?? mouseScreen
             guard slot.isValid, let screen else { skipped.append(slot.app); continue }
             let app: NSRunningApplication?
@@ -3102,7 +3075,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let frame = slot.frame(in: screen.visibleFrame)
             let target = WindowTiling.flip(frame, primaryTop: screens.first?.frame.maxY ?? screen.frame.maxY)
             app.activate(options: [])
-            if !WindowTiling.place(window, at: target, side: "") { skipped.append(slot.app) }
+            if !(await WindowTiling.place(window, at: target)) { skipped.append(slot.app) }
         }
         return skipped
     }

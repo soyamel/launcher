@@ -43,6 +43,29 @@ enum WindowTiling {
         }
     }
 
+    static func grid(_ count: Int, in area: CGRect) -> [CGRect] {
+        let left = frame("left", in: area), right = frame("right", in: area)
+        if count == 2 { return [left, right] }
+        let topRight = frame("top", in: right), bottomRight = frame("bottom", in: right)
+        if count == 3 { return [left, topRight, bottomRight] }
+        return [frame("top", in: left), topRight, frame("bottom", in: left), bottomRight]
+    }
+
+    // Preserve proportional placement, keeping partially offscreen windows reachable.
+    static func portal(_ rect: CGRect, from index: Int, to number: Int?, areas: [CGRect]) -> CGRect? {
+        guard areas.indices.contains(index) else { return nil }
+        if let number, !(1...areas.count).contains(number) { return nil }
+        let source = areas[index], dest = areas[number.map { $0 - 1 } ?? (index + 1) % areas.count]
+        guard !source.isEmpty, !dest.isEmpty else { return nil }
+        let scaleX = dest.width / source.width, scaleY = dest.height / source.height
+        let width = min(dest.width, (rect.width * scaleX).rounded())
+        let height = min(dest.height, (rect.height * scaleY).rounded())
+        let x = dest.minX + ((rect.minX - source.minX) * scaleX).rounded()
+        let y = dest.minY + ((rect.minY - source.minY) * scaleY).rounded()
+        return CGRect(x: min(max(dest.minX, x), dest.maxX - width),
+                      y: min(max(dest.minY, y), dest.maxY - height), width: width, height: height)
+    }
+
     static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
@@ -78,28 +101,83 @@ enum WindowTiling {
         return CGRect(origin: origin, size: size)
     }
 
-    // Resize before moving. macOS can clamp the position of a wide window
-    // against the screen edge if it is moved to the right half first.
-    static func place(_ window: AXUIElement, at target: CGRect, side: String) -> Bool {
-        var size = target.size
-        guard let sizeValue = AXValueCreate(.cgSize, &size) else { return false }
-        let resized = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
-        var origin = target.origin
-        let actual = bounds(window)
-        if let actual {
-            // Only oversized windows need an offset to keep the outside edge flush.
-            if side == "right" || side == "right3" { origin.x = target.maxX - max(actual.width, target.width) }
-            if side == "bottom" { origin.y = target.maxY - max(actual.height, target.height) }
-        }
-        guard let pos = AXValueCreate(.cgPoint, &origin) else { return false }
-        let moved = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, pos)
-        guard moved == .success, resized == .success else { return false }
+    @MainActor
+    static func place(_ window: AXUIElement, at target: CGRect, side: String = "") async -> Bool {
+        AXUIElementSetMessagingTimeout(window, 0.3)
+        // With enhanced UI, AX reports the requested frame even while the
+        // window is still animating. Let that transition finish before polling.
+        var pid: pid_t = 0
+        let animated = AXUIElementGetPid(window, &pid) == .success &&
+            attribute(AXUIElementCreateApplication(pid), "AXEnhancedUserInterface") as? Bool == true
+        return await place(at: target, side: side, animated: animated, read: {
+            guard !isFullScreen(window), attribute(window, kAXMinimizedAttribute) as? Bool != true else { return nil }
+            return bounds(window)
+        }, move: { point in
+            var point = point
+            guard let value = AXValueCreate(.cgPoint, &point) else { return false }
+            return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value) == .success
+        }, resize: { size in
+            var size = size
+            guard let value = AXValueCreate(.cgSize, &size) else { return false }
+            return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) == .success
+        })
+    }
 
-        // AppKit can cap the first resize at the space below or to the right
-        // of the old origin. Once positioned, the full tile fits.
-        if let actual, actual.height < target.height || actual.width < target.width {
-            return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue) == .success
+    // An AX write can succeed before AppKit applies it. A second write during
+    // that animation can replace the first one using the old frame.
+    @MainActor
+    static func place(at target: CGRect, side: String, animated: Bool = false, read: () -> CGRect?,
+                      move: (CGPoint) -> Bool, resize: (CGSize) -> Bool) async -> Bool {
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 1 }
+        func positioned(_ rect: CGRect, _ point: CGPoint) -> Bool {
+            near(rect.minX, point.x) && near(rect.minY, point.y)
         }
-        return true
+        func sized(_ rect: CGRect, _ size: CGSize) -> Bool {
+            near(rect.width, size.width) && near(rect.height, size.height)
+        }
+        func matches(_ rect: CGRect) -> Bool {
+            positioned(rect, target.origin) && sized(rect, target.size)
+        }
+        // Require two observations so a transient frame cannot finish the command.
+        func settle(_ reached: (CGRect) -> Bool) async -> CGRect? {
+            if animated {
+                do { try await Task.sleep(nanoseconds: 275_000_000) } catch { return nil }
+            }
+            var previousMatch = false
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.45
+            repeat {
+                do { try await Task.sleep(nanoseconds: 25_000_000) } catch { return nil }
+                guard !Task.isCancelled, let rect = read() else { return nil }
+                let match = reached(rect)
+                if (previousMatch && match) || ProcessInfo.processInfo.systemUptime >= deadline { return rect }
+                previousMatch = match
+            } while true
+        }
+
+        guard !target.isEmpty, !Task.isCancelled, var rect = read() else { return false }
+        for _ in 0..<2 {
+            if matches(rect) { return true }
+            // Shrink before crossing a screen edge, but defer all growth until
+            // the new origin is in place. Otherwise macOS caps it at the old edge.
+            let fit = CGSize(width: min(rect.width, target.width), height: min(rect.height, target.height))
+            if !sized(rect, fit) {
+                guard resize(fit), let actual = await settle({ sized($0, fit) }) else { return false }
+                rect = actual
+            }
+            var origin = target.origin
+            if side == "right" || side == "right3" { origin.x -= max(0, rect.width - target.width) }
+            if side == "bottom" { origin.y -= max(0, rect.height - target.height) }
+            if !positioned(rect, origin) {
+                guard move(origin), let actual = await settle({ positioned($0, origin) }) else { return false }
+                rect = actual
+                if !positioned(rect, origin) { continue }
+            }
+            if !sized(rect, target.size) {
+                guard resize(target.size), let actual = await settle(matches) else { return false }
+                rect = actual
+            }
+            if matches(rect) { return true }
+        }
+        return false
     }
 }

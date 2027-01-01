@@ -10,34 +10,43 @@ extension WindowTiling {
         return unsafeBitCast(symbol, to: WindowNumber.self)
     }()
 
-    private enum Lookup {
-        case found(AXUIElement), empty, unavailable
-    }
-
-    private static func currentWindow(_ app: AXUIElement, pid: pid_t) -> Lookup {
+    // Match standard windows to WindowServer's front-to-back order. A window
+    // on another Space can have exactly the same bounds as an onscreen one.
+    static func visibleWindows(limit: Int, pid: pid_t? = nil) -> [AXUIElement]? {
         guard let getWindowNumber,
-              let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement],
               let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                     kCGNullWindowID) as? [[String: Any]] else { return .unavailable }
-        let visible = rows.compactMap { row -> CGWindowID? in
-            guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
-                  row[kCGWindowLayer as String] as? Int == 0 else { return nil }
-            return row[kCGWindowNumber as String] as? CGWindowID
-        }
+                                                     kCGNullWindowID) as? [[String: Any]] else { return nil }
+        var result = [AXUIElement]()
+        var inspected = Set<pid_t>()
         var candidates = [CGWindowID: AXUIElement]()
         var uncertain = false
-        for window in windows {
-            guard attribute(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
-                  attribute(window, kAXMinimizedAttribute) as? Bool != true, !isFullScreen(window) else { continue }
-            var id: CGWindowID = 0
-            if getWindowNumber(window, &id) == .success { candidates[id] = window }
-            else { uncertain = true }
+        for row in rows {
+            guard row[kCGWindowLayer as String] as? Int == 0,
+                  let owner = row[kCGWindowOwnerPID as String] as? pid_t, owner != getpid(),
+                  pid == nil || pid == owner,
+                  let id = row[kCGWindowNumber as String] as? CGWindowID else { continue }
+            if inspected.insert(owner).inserted {
+                if pid == nil && NSRunningApplication(processIdentifier: owner)?.activationPolicy != .regular { continue }
+                let app = AXUIElementCreateApplication(owner)
+                AXUIElementSetMessagingTimeout(app, 0.4)
+                guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else {
+                    uncertain = true
+                    continue
+                }
+                for window in windows {
+                    guard attribute(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+                          attribute(window, kAXMinimizedAttribute) as? Bool != true, !isFullScreen(window) else { continue }
+                    var number: CGWindowID = 0
+                    if getWindowNumber(window, &number) == .success { candidates[number] = window }
+                    else { uncertain = true }
+                }
+            }
+            if let window = candidates[id] {
+                result.append(window)
+                if result.count == limit { break }
+            }
         }
-        // WindowServer returns front-to-back order, including covered windows.
-        for id in visible {
-            if let window = candidates[id] { return .found(window) }
-        }
-        return uncertain ? .unavailable : .empty
+        return result.isEmpty && uncertain ? nil : result
     }
 
     // Press the app's own New Window menu item without activating a different
@@ -63,8 +72,7 @@ extension WindowTiling {
     }
 
     @MainActor
-    static func tileApplication(path: String, side: String, frame: CGRect,
-                                stillCurrent: () -> Bool) async -> String? {
+    static func tileApplication(path: String, side: String, frame: CGRect) async -> String? {
         guard AXIsProcessTrusted() else { return "请在系统设置 → 隐私与安全性 → 辅助功能中允许 Spark。" }
         let workspace = NSWorkspace.shared
         let existing = workspace.runningApplications.first { $0.bundleURL?.path == path && !$0.isTerminated }
@@ -83,15 +91,16 @@ extension WindowTiling {
         let name = target.localizedName ?? "应用"
         var requested = false
         for attempt in 0..<50 {
-            guard stillCurrent(), !target.isTerminated else { return nil }
-            switch currentWindow(app, pid: target.processIdentifier) {
-            case .found(let window):
-                guard place(window, at: frame, side: side) else { return "无法调整「\(name)」的窗口。" }
+            guard !Task.isCancelled, !target.isTerminated else { return nil }
+            let windows = visibleWindows(limit: 1, pid: target.processIdentifier)
+            if let window = windows?.first {
+                let placed = await place(window, at: frame, side: side)
+                guard !Task.isCancelled, !target.isTerminated else { return nil }
                 AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
                 AXUIElementPerformAction(window, kAXRaiseAction as CFString)
                 target.activate(options: [])
-                return nil
-            case .empty:
+                return placed ? nil : "无法将「\(name)」调整到指定位置和大小。"
+            } else if windows != nil {
                 // Give an unhidden or newly launched app time to publish its first window.
                 if !requested, target.isFinishedLaunching, attempt >= (existing == nil ? 15 : 2) {
                     requested = true
@@ -99,7 +108,6 @@ extension WindowTiling {
                         return "无法在当前桌面为「\(name)」新建窗口。"
                     }
                 }
-            case .unavailable: break
             }
             do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return nil }
         }

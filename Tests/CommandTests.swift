@@ -56,9 +56,9 @@ extension AppDelegate {
         Probe.action = path + side
     }
     func portalCurrent(targetIndex: Int? = nil) { Probe.action = "portal\(targetIndex ?? 0)" }
-    @discardableResult func applyLayout(_ template: LayoutTemplate) -> [String] {
+    func applyLayout(_ template: LayoutTemplate, completion: (([String]) -> Void)? = nil) {
         Probe.action = template.name
-        return []
+        completion?([])
     }
     func runShell(_ path: String, _ args: [String]) { Probe.action = ([path] + args).joined(separator: " ") }
     func appleScript(_ script: String) { Probe.action = script }

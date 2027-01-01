@@ -107,6 +107,8 @@ With Accessibility access, Spark checks for repeated failures to respond during 
 
 **App window tiling.** Spark uses the frontmost standard window on the current desktop, skipping minimized and full-screen windows. It launches the app if needed. If there is no suitable window, Spark tries the app’s New Window menu item once. Apps without a recognized New Window action may require you to open a window manually. Allow Spark in Accessibility for window control.
 
+Window commands wait for position and size changes to settle and verify the resulting frame. Spark retries missed adjustments once. Reopening Spark or switching Spaces cancels pending moves. Apps with a minimum window size may not fit small tiles. `/f` fills the available desktop and leaves the menu bar and Dock accessible.
+
 **Temporary window aliases.** Keep `/h`, `/l`, `/f`, `/h3`, `/c3` and `/l3` for now. If a future command needs one of these names, remind the user that the alias can be removed or reassigned before changing it. Keep the original `/m` commands available.
 
 Most two-letter commands also work with a slash prefix (`/c`, `/b`, …).
@@ -233,6 +235,7 @@ Run `Tests/regression.sh` on an unlocked Mac with the Xcode Command Line Tools, 
 | `commands` | Search and aliases, calculator, help, URL and bookmark handling, browser tabs, files, VS Code, app management, 14 system actions, tiling, screens, ports, timers, clipboard, snippets, notes, messages, AI history, six settings tabs, themes and local zsh output |
 | `incognito`, `incognito-asan` | Search encoding, mode check before navigation, repeated Return, cleared private queries, stale rows and focus restoration. The second build uses release optimization and Address Sanitizer. |
 | `translations`, `layouts` | All AI and translation provider pairs, CLI isolation, selected-text explanations, timeouts, errors, layout generation, geometry, edits and save conflicts |
+| `window-tiling` | Delayed AppKit window moves, half and third tiles, verified retries, cancellation, split grids and simulated displays |
 | `restart` | Duplicate requests, normal and slow exits, cancelled saves, permission errors, unresponsive apps, force-quit confirmation and recovery |
 | `session-updates`, `session-scopes`, `teams` | Session filters, shortcuts, preview cards, editor replies, retry, update delivery and offline plugin behavior |
 | `package-*` | Build, unpack and verify the manifest, executable and ad hoc signature of each of the four plugins |

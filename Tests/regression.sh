@@ -26,7 +26,7 @@ run_suite() {
     fi
 }
 # Run in series. Several AppKit fixtures briefly need the key window.
-for suite in commands incognito translations layouts restart session-updates session-scopes; do
+for suite in commands incognito translations layouts window-tiling restart session-updates session-scopes; do
     run_suite "$suite" bash "Tests/$suite.sh"
 done
 run_suite teams bash -euo pipefail -c '
